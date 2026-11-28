@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"crypto/tls"
+	"errors"
 	"net"
 	"testing"
 	"time"
@@ -124,4 +125,43 @@ func TestSMTPImplicitTLS(t *testing.T) {
 	send(t, conn, "EHLO test")
 	readEHLO(t, read, "")
 	send(t, conn, "QUIT")
+}
+
+// A client that opens an implicit TLS connection and never sends a ClientHello is cut off by
+// smtp.read_timeout: the handshake had no read deadline and the session stayed open forever.
+func TestImplicitTLSSilentClientCutOff(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	store, err := sqlite.Open(ctx, "file:"+t.TempDir()+"/store.sqlite")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	certFile, keyFile := tlstest.WritePEM(t, t.TempDir(), []string{"localhost"})
+	certs, err := tlsload.Load(certFile, keyFile, "1.2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tlsLn, err := certs.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	inbox := mail.NewInbox(store, blob.NewFS(t.TempDir()+"/blobs"))
+	srv := smtp.NewServer(log.New("error"), "127.0.0.1:0", directory.NewLocal(store), inbox, nil, "", "", smtp.Options{Certs: certs, ReadTimeout: time.Second})
+	sctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	go func() { _ = srv.ServeTLSListener(sctx, tlsLn) }()
+
+	conn, err := net.Dial("tcp", tlsLn.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_ = conn.SetReadDeadline(time.Now().Add(10 * time.Second))
+	start := time.Now()
+	_, err = conn.Read(make([]byte, 1))
+	var ne net.Error
+	if errors.As(err, &ne) && ne.Timeout() {
+		t.Fatalf("silent TLS client still connected after %v (read timeout 1s)", time.Since(start).Round(time.Second))
+	}
 }

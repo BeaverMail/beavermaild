@@ -108,6 +108,9 @@ func newSession(log *slog.Logger, conn net.Conn, dir *directory.Local, inbox *ma
 }
 
 func (s *session) run(ctx context.Context) error {
+	// On implicit TLS the greeting's write runs the handshake, which reads the ClientHello: without
+	// a read deadline a client that never sends one held its session forever.
+	s.bumpReadDeadline()
 	if err := s.untagged("OK BeaverMail IMAP4rev1 ready"); err != nil {
 		return err
 	}

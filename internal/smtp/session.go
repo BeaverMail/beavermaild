@@ -138,6 +138,9 @@ func newSession(log *slog.Logger, conn net.Conn, dir *directory.Local, inbox *ma
 
 func (s *session) run(ctx context.Context) error {
 	s.log.Debug("smtp connect", "ip", s.clientIP(), "submission", s.submission)
+	// On implicit TLS the banner's write runs the handshake, which reads the ClientHello: without a
+	// read deadline a client that never sends one held its session forever.
+	s.bumpReadDeadline()
 	if err := s.writef("220 %s ESMTP BeaverMail", s.hostname); err != nil {
 		return err
 	}

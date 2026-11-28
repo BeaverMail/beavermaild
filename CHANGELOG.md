@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Security (SMTP 465, IMAP 993): a client that opens an implicit TLS connection and never sends
+  its TLS hello is now cut off by the read timeout. The handshake had no deadline, so such
+  connections stayed open forever and a few hundred of them filled the listener's connection cap
+  (submission has no per-IP cap).
 - Security (SMTP, RFC 2920): a pipelined command group is no longer read ahead in full. A client
   that kept its group open (every TCP segment cut mid-line) made the server hold every command in
   memory, about 13 times what it sent (200 MiB of NOOP, 2.6 GiB). Commands now run as they are

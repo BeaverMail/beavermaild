@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"crypto/tls"
+	"errors"
 	"net"
 	"testing"
 	"time"
@@ -167,4 +168,44 @@ func TestIMAPLOGINRequiresTLS(t *testing.T) {
 	expectPrefix(t, read, "* OK")
 	send(t, conn, "a1 LOGIN alice@localhost beaver")
 	expectPrefix(t, read, "a1 NO TLS required")
+}
+
+// A client that opens an implicit TLS connection and never sends a ClientHello is cut off by the
+// read timeout: the greeting's write runs the handshake, which had no read deadline, so the
+// session stayed open forever.
+func TestIMAPImplicitTLSSilentClientCutOff(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	store, err := sqlite.Open(ctx, "file:"+t.TempDir()+"/store.sqlite")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	certFile, keyFile := tlstest.WritePEM(t, t.TempDir(), []string{"localhost"})
+	certs, err := tlsload.Load(certFile, keyFile, "1.2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tlsLn, err := certs.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	inbox := mail.NewInbox(store, blob.NewFS(t.TempDir()+"/blobs"))
+	srv := imap.NewServer(log.New("error"), "127.0.0.1:0", directory.NewLocal(store), inbox, imap.Options{Certs: certs, ReadTimeout: time.Second})
+	sctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	go func() { _ = srv.ServeTLSListener(sctx, tlsLn) }()
+
+	conn, err := net.Dial("tcp", tlsLn.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_ = conn.SetReadDeadline(time.Now().Add(10 * time.Second))
+	start := time.Now()
+	_, err = conn.Read(make([]byte, 1))
+	var ne net.Error
+	if errors.As(err, &ne) && ne.Timeout() {
+		t.Fatalf("silent TLS client still connected after %v (read timeout 1s)", time.Since(start).Round(time.Second))
+	}
 }
