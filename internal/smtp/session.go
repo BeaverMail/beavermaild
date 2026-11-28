@@ -81,6 +81,7 @@ type session struct {
 	mailCmds, accepted               int // inbound: MAIL commands and messages accepted (DNS-work limits)
 	heloCmds                         int // inbound: EHLO/HELO commands (each one is an SPF check)
 	nonMailCmds                      int // commands since the last accepted message, MAIL/RCPT/DATA/BDAT/QUIT/AUTH aside
+	errReplies, rcptOvershoot        int // since the last accepted message: 4xx/5xx replies, RCPT past MaxRecipients
 	// postmasters caches ResolvePostmaster per tenant: it scans every account, and a client could
 	// otherwise repeat RCPT TO:<postmaster@...> up to MaxRecipients times per transaction.
 	postmasters map[uint32][]storage.Account
@@ -207,6 +208,10 @@ func (s *session) run(ctx context.Context) error {
 		}
 		if stop {
 			return nil
+		}
+		if s.errReplies > MaxErrors {
+			_ = s.writef(replyTooManyErrors)
+			return s.flushReplies()
 		}
 		// A refused MAIL blocks the RCPT and DATA of its own group only: the group ends at a command
 		// that must be its last (RFC 2920 3.1) or where the input runs out.
@@ -462,7 +467,12 @@ func (s *session) handleRcpt(ctx context.Context, arg string, mailBlocked bool) 
 		return s.writef(replyBadSequence)
 	}
 	if s.txnRcpts >= MaxRecipients {
-		return s.writef(replyTooManyRcpts) // RFC 5321 4.5.3.1.10
+		// RFC 5321 4.5.3.1.10: the client sends the rest in a new transaction, so these refusals
+		// are no error; past as many again they are (Postfix's smtpd_recipient_overshoot_limit).
+		if s.rcptOvershoot++; s.rcptOvershoot > MaxRecipients {
+			s.errReplies++
+		}
+		return s.writef(replyTooManyRcpts)
 	}
 	// RFC 6531 3.3: UTF-8 in a parameter value (a "utf-8" ORCPT, RFC 6533 3) only with SMTPUTF8.
 	if addressNeedsUTF8(rcptParams.Orcpt) && !s.mailUTF8 {
@@ -1065,7 +1075,7 @@ func (s *session) finishDelivery(ctx context.Context, header []byte) error {
 		s.sendGate.RecordSend(s.principal.Email())
 	}
 	s.accepted++
-	s.nonMailCmds = 0
+	s.nonMailCmds, s.errReplies, s.rcptOvershoot = 0, 0, 0
 	s.log.Info("smtp accepted", "ip", s.clientIP(), "from", s.mailFrom, "rcpts", s.rcptAddresses(), "size", int64(len(header))+s.spool.bodyN, "submission", s.submission, "tls", tlsload.Describe(s.conn))
 	if err := s.writef(replyOK); err != nil {
 		return err
@@ -1271,6 +1281,10 @@ func (s *session) writef(format string, args ...any) error {
 	// Rejections are otherwise invisible to the operator (greylist, unknown user, filter, auth).
 	if line[0] == '4' || line[0] == '5' {
 		s.log.Info("smtp reply", "ip", s.clientIP(), "cmd", s.curCmd, "from", s.mailFrom, "reply", strings.TrimRight(line, "\r\n"), "submission", s.submission, "tls", tlsload.Describe(s.conn))
+	}
+	// MaxErrors: refusals count, but 452 for too many recipients is counted by handleRcpt.
+	if (line[0] == '4' || line[0] == '5') && format != replyTooManyRcpts {
+		s.errReplies++
 	}
 	if s.held != nil {
 		s.held.WriteString(line)

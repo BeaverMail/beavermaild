@@ -48,6 +48,7 @@ const (
 	replyTooManyMail         = "421 4.7.0 Too many transactions, closing connection"
 	replyTooManyHelo         = "421 4.7.0 Too many EHLO commands, closing connection"
 	replyTooManyNonMail      = "421 4.7.0 Too many non-mail commands, closing connection"
+	replyTooManyErrors       = "421 4.7.0 Too many errors, closing connection"
 	replyTooManyFromIP       = "421 4.7.0 Too many connections from your address"
 	replyLocalError          = "451 4.3.0 Local error in processing"
 	replyOutboundUnavailable = "451 4.3.0 Outbound delivery unavailable"
@@ -82,4 +83,8 @@ const (
 	// connection slot forever, and VRFY loops cost directory lookups. 100 as Postfix's
 	// smtpd_junk_command_limit, reset by every accepted message as there (Exim counts per session).
 	MaxNonMailCommands = 100
+	// MaxErrors 4xx/5xx replies without an accepted message end the session: a client looping on
+	// refused commands (RCPT or DATA without MAIL, MAIL without AUTH) kept a connection forever.
+	// 20 as Postfix's smtpd_hard_error_limit, reset by every accepted message as there.
+	MaxErrors = 20
 )

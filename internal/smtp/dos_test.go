@@ -151,3 +151,63 @@ func TestInboundNonMailCommandLimit(t *testing.T) {
 		t.Fatal("session still open after the limit")
 	}
 }
+
+// A session may get at most MaxErrors 4xx/5xx replies between accepted messages: before, a client
+// looping on refused commands (here RCPT and DATA without MAIL) kept a connection forever. An
+// accepted message starts the count again; 452 for too many recipients counts only past
+// MaxRecipients of them (RFC 5321 4.5.3.1.10: the client sends the rest in a new transaction).
+func TestInboundErrorLimit(t *testing.T) {
+	t.Parallel()
+	conn, read := dialInbound(t, inboundServer(t, smtp.Options{}))
+	expect(t, read, "220")
+	send(t, conn, "EHLO client.example.org")
+	readEHLO(t, read, "")
+	for range smtp.MaxErrors {
+		send(t, conn, "RCPT TO:<alice@localhost>")
+		expect(t, read, "503")
+	}
+	send(t, conn, "MAIL FROM:<bob@example.org>")
+	expect(t, read, "250")
+	for range smtp.MaxRecipients {
+		send(t, conn, "RCPT TO:<alice@localhost>")
+		expect(t, read, "250")
+	}
+	for range smtp.MaxRecipients {
+		send(t, conn, "RCPT TO:<alice@localhost>")
+		expect(t, read, "452")
+	}
+	send(t, conn, "DATA")
+	expect(t, read, "354")
+	send(t, conn, "From: <bob@example.org>\r\n\r\nhi\r\n.")
+	expect(t, read, "250")
+
+	for range smtp.MaxErrors {
+		send(t, conn, "DATA")
+		expect(t, read, "503")
+	}
+	send(t, conn, "DATA")
+	expect(t, read, "503")
+	expect(t, read, "421 4.7.0 Too many errors")
+	if _, err := read.ReadString('\n'); err == nil {
+		t.Fatal("session still open after the limit")
+	}
+
+	// Past MaxRecipients refusals of too many recipients, each one is an error.
+	conn, read = dialInbound(t, inboundServer(t, smtp.Options{}))
+	expect(t, read, "220")
+	send(t, conn, "EHLO client.example.org")
+	readEHLO(t, read, "")
+	send(t, conn, "MAIL FROM:<bob@example.org>")
+	expect(t, read, "250")
+	for range 2 * smtp.MaxRecipients {
+		send(t, conn, "RCPT TO:<alice@localhost>")
+		expect(t, read, "")
+	}
+	for range smtp.MaxErrors {
+		send(t, conn, "RCPT TO:<alice@localhost>")
+		expect(t, read, "452")
+	}
+	send(t, conn, "RCPT TO:<alice@localhost>")
+	expect(t, read, "452")
+	expect(t, read, "421 4.7.0 Too many errors")
+}

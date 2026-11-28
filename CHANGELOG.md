@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Security (SMTP): at most 20 error replies (4xx/5xx) between accepted messages, as Postfix's
+  `smtpd_hard_error_limit`; the next one is followed by 421 and the session ends. A client looping
+  on refused commands (RCPT or DATA without MAIL, MAIL without AUTH) kept a connection open
+  forever. The 452 for too many recipients counts only past 1000 of them, as Postfix's
+  `smtpd_recipient_overshoot_limit`: a client sends the rest in a new transaction (RFC 5321
+  4.5.3.1.10). An inbound message greylisted for over 20 recipients now has its session closed at
+  the 21st; the sender retries as it does for any 4xx.
 - Security (SMTP): at most 100 commands other than MAIL, RCPT, DATA, BDAT, QUIT and AUTH (NOOP,
   RSET, HELP, VRFY, EHLO...) between accepted messages, as Postfix's `smtpd_junk_command_limit`;
   the 101st gets 421 and the session ends. A NOOP every few minutes kept a connection open
