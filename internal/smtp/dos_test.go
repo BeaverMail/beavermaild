@@ -119,3 +119,35 @@ func TestInboundHeloLimit(t *testing.T) {
 	send(t, conn, "HELO again.example.org")
 	expect(t, read, "421 4.7.0 Too many EHLO")
 }
+
+// A session may send at most MaxNonMailCommands commands such as NOOP, RSET or HELP between
+// accepted messages: before, a NOOP every few minutes kept a connection slot forever. An accepted
+// message starts the count again.
+func TestInboundNonMailCommandLimit(t *testing.T) {
+	t.Parallel()
+	conn, read := dialInbound(t, inboundServer(t, smtp.Options{}))
+	expect(t, read, "220")
+	send(t, conn, "EHLO client.example.org")
+	readEHLO(t, read, "")
+	for range smtp.MaxNonMailCommands - 1 { // EHLO was the first
+		send(t, conn, "NOOP")
+		expect(t, read, "250")
+	}
+	send(t, conn, "MAIL FROM:<bob@example.org>")
+	expect(t, read, "250")
+	send(t, conn, "RCPT TO:<alice@localhost>")
+	expect(t, read, "250")
+	send(t, conn, "DATA")
+	expect(t, read, "354")
+	send(t, conn, "From: <bob@example.org>\r\n\r\nhi\r\n.")
+	expect(t, read, "250")
+	for i := range smtp.MaxNonMailCommands {
+		send(t, conn, []string{"NOOP", "RSET"}[i%2])
+		expect(t, read, "250")
+	}
+	send(t, conn, "NOOP")
+	expect(t, read, "421 4.7.0 Too many non-mail commands")
+	if _, err := read.ReadString('\n'); err == nil {
+		t.Fatal("session still open after the limit")
+	}
+}

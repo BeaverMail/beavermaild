@@ -47,6 +47,7 @@ const (
 	replyTooManyUnknown      = "421 4.7.0 Too many unrecognized commands, closing connection"
 	replyTooManyMail         = "421 4.7.0 Too many transactions, closing connection"
 	replyTooManyHelo         = "421 4.7.0 Too many EHLO commands, closing connection"
+	replyTooManyNonMail      = "421 4.7.0 Too many non-mail commands, closing connection"
 	replyTooManyFromIP       = "421 4.7.0 Too many connections from your address"
 	replyLocalError          = "451 4.3.0 Local error in processing"
 	replyOutboundUnavailable = "451 4.3.0 Outbound delivery unavailable"
@@ -76,4 +77,9 @@ const (
 	// argument (up to ~110 DNS queries and 20 s, RFC 7208 4.6.4). A client sends two (before and
 	// after STARTTLS).
 	MaxHeloPerSession = 10
+	// MaxNonMailCommands commands other than MAIL, RCPT, DATA, BDAT, QUIT and AUTH (NOOP, RSET, HELP,
+	// VRFY, EHLO...) without an accepted message end the session: a NOOP every few minutes kept a
+	// connection slot forever, and VRFY loops cost directory lookups. 100 as Postfix's
+	// smtpd_junk_command_limit, reset by every accepted message as there (Exim counts per session).
+	MaxNonMailCommands = 100
 )

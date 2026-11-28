@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Security (SMTP): at most 100 commands other than MAIL, RCPT, DATA, BDAT, QUIT and AUTH (NOOP,
+  RSET, HELP, VRFY, EHLO...) between accepted messages, as Postfix's `smtpd_junk_command_limit`;
+  the 101st gets 421 and the session ends. A NOOP every few minutes kept a connection open
+  forever, and VRFY loops cost directory lookups.
 - Security (SMTP 465, IMAP 993): a client that opens an implicit TLS connection and never sends
   its TLS hello is now cut off by the read timeout. The handshake had no deadline, so such
   connections stayed open forever and a few hundred of them filled the listener's connection cap

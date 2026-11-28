@@ -80,6 +80,7 @@ type session struct {
 	goodRcpts, badRcpts, unknownCmds int
 	mailCmds, accepted               int // inbound: MAIL commands and messages accepted (DNS-work limits)
 	heloCmds                         int // inbound: EHLO/HELO commands (each one is an SPF check)
+	nonMailCmds                      int // commands since the last accepted message, MAIL/RCPT/DATA/BDAT/QUIT/AUTH aside
 	// postmasters caches ResolvePostmaster per tenant: it scans every account, and a client could
 	// otherwise repeat RCPT TO:<postmaster@...> up to MaxRecipients times per transaction.
 	postmasters map[uint32][]storage.Account
@@ -267,6 +268,13 @@ func (s *session) dispatch(ctx context.Context, cmd, arg string, mailBlocked boo
 	if cmd == "BDAT" {
 		if chunk, err = s.consumeBDAT(arg, mailBlocked); err != nil {
 			return false, false, err
+		}
+	}
+	switch cmd {
+	case "MAIL", "RCPT", "DATA", "BDAT", "QUIT", "AUTH": // AUTH has its own limiter (authGate)
+	default:
+		if s.nonMailCmds++; s.nonMailCmds > MaxNonMailCommands {
+			return true, false, s.writef(replyTooManyNonMail)
 		}
 	}
 	// Submission without TLS is of no use (AUTH needs it), and smtp.require_starttls_from names inbound
@@ -1057,6 +1065,7 @@ func (s *session) finishDelivery(ctx context.Context, header []byte) error {
 		s.sendGate.RecordSend(s.principal.Email())
 	}
 	s.accepted++
+	s.nonMailCmds = 0
 	s.log.Info("smtp accepted", "ip", s.clientIP(), "from", s.mailFrom, "rcpts", s.rcptAddresses(), "size", int64(len(header))+s.spool.bodyN, "submission", s.submission, "tls", tlsload.Describe(s.conn))
 	if err := s.writef(replyOK); err != nil {
 		return err
