@@ -5,6 +5,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -14,6 +15,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
+	"unicode"
 
 	"github.com/BeaverMail/beavermaild/internal/directory"
 	"github.com/BeaverMail/beavermaild/internal/mail"
@@ -143,20 +145,31 @@ func (s *session) run(ctx context.Context) error {
 	// On implicit TLS the banner's write runs the handshake, which reads the ClientHello: without a
 	// read deadline a client that never sends one held its session forever.
 	s.bumpReadDeadline()
-	if err := s.writef("220 %s ESMTP BeaverMail", s.hostname); err != nil {
-		return err
+	// Implicit TLS: handshake first, so a client that never completes it costs no PTR, ASN or filter
+	// call. Both directions are bounded, as STARTTLS is by the reply write and the command read.
+	if tc, ok := s.conn.(*tls.Conn); ok {
+		if s.readTimeout > 0 {
+			_ = s.conn.SetWriteDeadline(time.Now().Add(s.readTimeout))
+		}
+		if err := tc.Handshake(); err != nil {
+			return err
+		}
 	}
+	// The connect filter runs before the greeting, which it decides: 220, or 554 in its place (RFC 5321
+	// 3.1, 4.3.2). After a 220 its refusal was a reply to no command.
 	s.ensureIPRev(ctx)
 	s.ensureASN(ctx)
 	if out, err := s.runFilter(ctx, FilterPhaseConnect, nil, ""); err != nil {
 		return err
+	} else if out.Action == FilterActionReject {
+		return s.refuseSession()
 	} else if out.Action != FilterActionAccept {
-		reply, _ := s.replyFilterAction(out.Action)
-		if reply == "" {
-			reply = replyConnectionRejected
-		}
-		_ = s.writef(reply)
+		// The greeting is 220 or 554 (RFC 5321 4.3.2): any other outcome closes with 421 (3.8).
+		_ = s.writef(replyConnectionTempfail)
 		return nil
+	}
+	if err := s.writef("220 %s ESMTP BeaverMail", s.hostname); err != nil {
+		return err
 	}
 	// Commands are read and run one at a time: reading a whole pipelined group first let a client
 	// that never ends one (every TCP segment cut mid-line) grow it without limit.
@@ -217,6 +230,31 @@ func (s *session) run(ctx context.Context) error {
 		// that must be its last (RFC 2920 3.1) or where the input runs out.
 		if !s.pipelining || !pipelineContinues(cmd) || !s.lineBuffered() {
 			mailBlocked = false
+		}
+	}
+}
+
+// refuseSession answers a client refused at connect: 554 in place of the 220, then 503 to every
+// command until QUIT, which a server sending 554 MUST wait for (RFC 5321 3.1). MaxErrors ends the
+// session of a client that never sends it (7.8).
+func (s *session) refuseSession() error {
+	if err := s.writef(replyConnectionRejected); err != nil {
+		return err
+	}
+	for {
+		line, err := s.readLine()
+		if err != nil && !errors.Is(err, errLineTooLong) {
+			return err
+		}
+		s.curCmd, _ = parseCommand(line)
+		if s.curCmd == "QUIT" {
+			return s.writef(replyBye)
+		}
+		if err := s.writef(replyBadSequence); err != nil {
+			return err
+		}
+		if s.errReplies > MaxErrors {
+			return s.writef(replyTooManyErrors)
 		}
 	}
 }
@@ -297,7 +335,9 @@ func (s *session) dispatch(ctx context.Context, cmd, arg string, mailBlocked boo
 	case "EHLO", "HELO":
 		// RFC 5321 4.1.4: a bad EHLO gets 501 and leaves the state alone; a good one resets like RSET.
 		domain, _, _ := strings.Cut(strings.TrimSpace(arg), " ")
-		if domain == "" {
+		// RFC 5321 4.1.1.1: Domain / address-literal, never control characters (NUL, TAB...), which would
+		// reach the SPF lookup, the logs and the filters.
+		if domain == "" || strings.IndexFunc(domain, unicode.IsControl) >= 0 {
 			return false, false, s.writef(replySyntaxHelo)
 		}
 		if !s.submission {
@@ -326,6 +366,11 @@ func (s *session) dispatch(ctx context.Context, cmd, arg string, mailBlocked boo
 	case "RCPT":
 		return false, false, s.handleRcpt(ctx, arg, mailBlocked)
 	case "DATA":
+		// RFC 5321 4.1.1.4: data = "DATA" CRLF. Taking "DATA x" as DATA would read as message text the
+		// commands a peer that refuses it (Postfix, Exim) sees as commands.
+		if arg != "" {
+			return false, false, s.writef(replySyntaxDATA)
+		}
 		if mailBlocked {
 			return false, false, s.writef(replyBadSequence)
 		}
@@ -346,6 +391,9 @@ func (s *session) dispatch(ctx context.Context, cmd, arg string, mailBlocked boo
 	case cmdLineTooLong:
 		return false, false, s.writef(replyLineTooLong)
 	case "RSET":
+		if arg != "" { // RFC 5321 4.1.1.5: 250 is owed to RSET "with no arguments"
+			return false, false, s.writef(replySyntaxRSET)
+		}
 		s.reset()
 		return false, false, s.writef(replyOK)
 	case "NOOP":
@@ -604,6 +652,17 @@ func (s *session) resolvePostmaster(ctx context.Context, tenantID uint32) ([]sto
 // addRcpt adds the recipient's targets to the transaction unless the rcpt-phase filter refuses it: a
 // refused recipient must not get the message anyway.
 func (s *session) addRcpt(ctx context.Context, addr string, targets ...rcptTarget) error {
+	// A repeated recipient is accepted once, as Postfix's duplicate filter does: 1000 RCPT of one
+	// address sent 1000 copies (and success DSNs) of a message the send limit counts once. It still
+	// counts toward MaxRecipients, and not as a good recipient against harvesting. The match is exact
+	// on the local part (case-sensitive, RFC 5321 2.4): Bob@ and bob@ stay two remote recipients
+	// (local copies are one per account anyway). The first RCPT's NOTIFY and ORCPT win.
+	for _, t := range s.rcpt {
+		if t.address == addr {
+			s.txnRcpts++
+			return s.writef(replyRcptOK)
+		}
+	}
 	n := len(s.rcpt)
 	s.rcpt = append(s.rcpt, targets...)
 	if out, err := s.runFilter(ctx, FilterPhaseRcpt, []string{addr}, ""); err != nil {

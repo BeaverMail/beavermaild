@@ -5,9 +5,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/BeaverMail/beavermaild/internal/directory"
+	"github.com/BeaverMail/beavermaild/internal/storage"
 )
 
 // cmdHelp returns a short list of supported SMTP commands.
@@ -45,14 +47,28 @@ func (s *session) cmdVrfy(ctx context.Context, arg string) error {
 	if addressNeedsUTF8(addr) && !utf8OK {
 		return s.writef(replyVRFYNeedsUTF8)
 	}
-	acc, _, err := s.dir.ResolveEmail(ctx, addr)
+	// RFC 5321 7.3: the answer is the one RCPT would give, so aliases and the catch-all verify too.
+	domain, err := DomainFromAddress(addr)
+	if err != nil {
+		return s.writef(replySyntaxVRFY)
+	}
+	accounts, err := s.resolveLocalRcpt(ctx, addr, domain)
+	if errors.Is(err, directory.ErrNotFound) && strings.EqualFold(localPart(addr), directory.PostmasterLocalPart) {
+		dom, derr := s.dir.LookupDomain(ctx, domain)
+		switch {
+		case derr == nil:
+			accounts, err = s.resolvePostmaster(ctx, dom.TenantID)
+		case !errors.Is(derr, directory.ErrNotFound):
+			return derr // as RCPT: a store failure is no "user unknown"
+		}
+	}
 	if err != nil {
 		if errors.Is(err, directory.ErrNotFound) {
 			return s.writef(replyUserUnknown)
 		}
 		return err
 	}
-	if !acc.Active {
+	if !slices.ContainsFunc(accounts, func(a storage.Account) bool { return a.Active }) {
 		return s.writef(replyUserInactive)
 	}
 	return s.writef(fmt.Sprintf("250 2.1.5 <%s>", normalizeEnvelopeAddress(addr)))

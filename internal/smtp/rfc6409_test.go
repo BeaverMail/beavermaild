@@ -21,6 +21,13 @@ import (
 // authenticated as the seeded alice@localhost.
 func submissionSession(t *testing.T) (net.Conn, *bufio.Reader) {
 	t.Helper()
+	conn, read, _ := submissionSessionQueue(t)
+	return conn, read
+}
+
+// submissionSessionQueue is submissionSession with the server's outbound queue.
+func submissionSessionQueue(t *testing.T) (net.Conn, *bufio.Reader, *mail.Queue) {
+	t.Helper()
 	ctx := context.Background()
 	store, err := sqlite.Open(ctx, "file:"+t.TempDir()+"/store.sqlite")
 	if err != nil {
@@ -41,7 +48,8 @@ func submissionSession(t *testing.T) (net.Conn, *bufio.Reader) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv := smtp.NewServer(log.New("error"), "127.0.0.1:0", dir, mail.NewInbox(store, blobs), mail.NewQueue(store, blobs), "", "", smtp.Options{Certs: certs})
+	queue := mail.NewQueue(store, blobs)
+	srv := smtp.NewServer(log.New("error"), "127.0.0.1:0", dir, mail.NewInbox(store, blobs), queue, "", "", smtp.Options{Certs: certs})
 	sctx, cancel := context.WithCancel(ctx)
 	t.Cleanup(cancel)
 	go func() { _ = srv.ServeSubmissionListener(sctx, tlsLn, true) }()
@@ -57,7 +65,7 @@ func submissionSession(t *testing.T) (net.Conn, *bufio.Reader) {
 	readEHLO(t, read, "AUTH PLAIN")
 	send(t, conn, "AUTH PLAIN "+plainCred("alice@localhost", directory.SeedPassword()))
 	expect(t, read, "235")
-	return conn, read
+	return conn, read, queue
 }
 
 // RFC 6409 4.2 (MUST), 5.1: recipient domains of a submission are well formed and fully qualified.

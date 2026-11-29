@@ -13,6 +13,8 @@ const (
 	replySyntaxRcpt          = "501 5.5.4 Syntax: RCPT TO:<address>"
 	replySyntaxBDAT          = "501 5.5.4 Syntax: BDAT <size> [LAST]"
 	replySyntaxVRFY          = "501 5.5.4 Syntax: VRFY <address>"
+	replySyntaxDATA          = "501 5.5.4 Syntax: DATA"
+	replySyntaxRSET          = "501 5.5.4 Syntax: RSET"
 	replyBadSequence         = "503 5.5.1 Bad sequence of commands"
 	replyBDATInProgress      = "503 5.5.1 BDAT transfer in progress"
 	replyTLSAlreadyActive    = "503 5.5.1 TLS already active"
@@ -56,6 +58,7 @@ const (
 	replyFilterReject        = "550 5.7.1 Message rejected"
 	replyFilterTempfail      = "451 4.7.0 Message temporarily rejected"
 	replyConnectionRejected  = "554 5.7.1 Connection refused"
+	replyConnectionTempfail  = "421 4.7.0 Service temporarily unavailable, closing connection"
 	replyMailboxFull         = "552 5.2.2 Mailbox full"
 )
 

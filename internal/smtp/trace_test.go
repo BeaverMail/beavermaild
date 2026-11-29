@@ -105,6 +105,10 @@ func TestResponseErrorEnhancedStatus(t *testing.T) {
 		"550 5.1 short":                  "",
 		"550 5.1.1234 detail too long":   "",
 		"550-5.1.1 continuation joined?": "",
+		// CVE-2026-43964 (Postfix over-read): a code with no text after its third number.
+		"550 5.1.1": "5.1.1",
+		"550 5.1.":  "",
+		"550 5.":    "",
 	} {
 		if got := (&ResponseError{Line: line}).EnhancedStatus(); got != want {
 			t.Errorf("%q: %q, want %q", line, got, want)

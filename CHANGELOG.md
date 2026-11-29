@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+- Fix (SMTP, RFC 5321 3.1): a plugin refusing a client at the `connect` phase now gets `554` in
+  place of the `220` greeting, and the server answers `503` to every command until `QUIT` (at most
+  20, then 421). Before, the greeting was `220` followed by the eom-phase reply (`550`, `451`, even
+  `250` for `discard`) and a close. `tempfail` and `discard` at `connect` now send `421` and close.
+  The connect filter, with its PTR and ASN lookups, runs before the greeting.
+- Security (SMTP): a recipient repeated in one transaction is taken once, as Postfix's duplicate
+  filter does. 1000 RCPT of one address queued 1000 copies (and as many success DSNs) of a message
+  the send limit counts once. The match is exact on the local part, which is case-sensitive
+  (`Bob@` and `bob@` stay two recipients); the first RCPT's NOTIFY and ORCPT parameters win.
+- Security (SMTP 465): the implicit TLS handshake now completes before the PTR and ASN lookups and
+  the connect filter, so a client that opens the port and never finishes TLS costs none of them.
+- Fix (SMTP, RFC 5321 4.1.1.4, 4.1.1.5): `DATA` and `RSET` with an argument get `501`. `DATA x`
+  started the message, so the commands after it became message text.
+- Fix (SMTP, RFC 5321 4.1.1.1): EHLO/HELO with a control character (NUL, TAB...) in its argument
+  gets `501`; it reached the SPF lookup, the logs and the filters.
+- Fix (SMTP, RFC 5321 7.3): with `smtp.vrfy_enabled`, VRFY verifies aliases and the catch-all as
+  RCPT accepts them; it answered `550` for them.
 - Security (SMTP): at most 20 error replies (4xx/5xx) between accepted messages, as Postfix's
   `smtpd_hard_error_limit`; the next one is followed by 421 and the session ends. A client looping
   on refused commands (RCPT or DATA without MAIL, MAIL without AUTH) kept a connection open

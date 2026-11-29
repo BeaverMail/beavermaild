@@ -57,7 +57,7 @@ Each SMTP transaction uses a monotonic string `id` (correlates request and respo
 
 | Phase | When | `body_path` |
 |-------|------|-------------|
-| `connect` | TCP accepted | omit |
+| `connect` | TCP accepted, before the greeting: `reject` sends `554` in place of `220` and answers `503` until `QUIT` (RFC 5321 3.1); `tempfail` and `discard` send `421` and close | omit |
 | `helo` | EHLO/HELO | omit |
 | `mail` | MAIL FROM | omit |
 | `rcpt` | RCPT TO (one line per recipient) | omit |

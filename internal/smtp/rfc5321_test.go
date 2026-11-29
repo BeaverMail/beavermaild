@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"net"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -171,6 +172,18 @@ func TestRFC5321Exchanges(t *testing.T) {
 			{"MAIL FROM:<a@example.org>", "503 "}, {"NOOP", "250 "}, {"HELO client.example", "250 "}, {"MAIL FROM:<a@example.org>", "250 "}}},
 		{"4.1.4 EHLO without a domain is 501 and changes nothing", false, []step{
 			{"EHLO", "501 "}, {"HELO", "501 "}, {"MAIL FROM:<a@example.org>", "503 "}}},
+		// Before: 250, and the NUL reached the SPF lookup, the logs and the filters.
+		{"4.1.1.1 EHLO/HELO with control characters is 501", false, []step{
+			{"HELO a\x00b.example", "501 "}, {"HELO a\tb.example", "501 "}, {"HELO a\x7fb.example", "501 "},
+			{"MAIL FROM:<a@example.org>", "503 "}}},
+		// Before: "DATA x" got 354 and the NOOP became message text.
+		{"4.1.1.4, 4.1.1.5 DATA and RSET take no arguments", true, []step{
+			{"MAIL FROM:<a@example.org>", "250 "}, {"RCPT TO:<alice@localhost>", "250 "},
+			{"DATA x", "501 5.5.4"}, {"RSET x", "501 5.5.4"}, {"NOOP", "250 "},
+			{"MAIL FROM:<b@example.org>", "503 "}}},
+		// Trailing spaces are no argument: the line is trimmed as for every command.
+		{"4.1.1.4 DATA with trailing spaces is DATA", true, []step{
+			{"MAIL FROM:<a@example.org>", "250 "}, {"RCPT TO:<alice@localhost>", "250 "}, {"DATA   ", "354 "}}},
 		{"4.1.4 MAIL inside an open transaction is 503", true, []step{
 			{"MAIL FROM:<a@example.org>", "250 "}, {"MAIL FROM:<b@example.org>", "503 "}, {"RCPT TO:<alice@localhost>", "250 "}}},
 		{"4.1.4 a new EHLO resets the transaction", true, []step{
@@ -203,5 +216,108 @@ func TestRFC5321Exchanges(t *testing.T) {
 				expect(t, read, st.want)
 			}
 		})
+	}
+}
+
+// RFC 5321 3.1: a session refused at connect gets 554 in place of the 220, then 503 to everything
+// until QUIT, which the server MUST wait for; a greeting is 220 or 554 (4.3.2), so any other filter
+// outcome is 421 and a close (3.8). Before: the eom-phase reply (550, 451, even 250) and a close.
+func TestRFC5321ConnectRefusal(t *testing.T) {
+	t.Parallel()
+	dial := func(t *testing.T, action string) (net.Conn, *bufio.Reader) {
+		t.Helper()
+		ctx := context.Background()
+		_, inbox, dir := openSMTPTestStore(t, ctx)
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		srv := smtp.NewServer(log.New("error"), ln.Addr().String(), dir, inbox, nil, "", "", smtp.Options{
+			Filter: phaseFilter{phase: smtp.FilterPhaseConnect, action: action},
+		})
+		sctx, cancel := context.WithCancel(ctx)
+		t.Cleanup(cancel)
+		go func() { _ = srv.ServeListener(sctx, ln) }()
+		conn, err := net.Dial("tcp", ln.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = conn.Close() })
+		_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
+		return conn, bufio.NewReader(conn)
+	}
+	closed := func(t *testing.T, read *bufio.Reader) {
+		t.Helper()
+		if line, err := read.ReadString('\n'); err == nil {
+			t.Fatalf("connection still open, read %q", line)
+		}
+	}
+
+	t.Run("reject waits for QUIT", func(t *testing.T) {
+		t.Parallel()
+		conn, read := dial(t, smtp.FilterActionReject)
+		expect(t, read, "554 5.7.1")
+		// An overlong line is one more refused command, not the end of the session.
+		for _, cmd := range []string{"EHLO client.example", "MAIL FROM:<a@example.org>", "STARTTLS", "NOOP " + strings.Repeat("x", 13000), "NOOP"} {
+			send(t, conn, cmd)
+			expect(t, read, "503 5.5.1")
+		}
+		send(t, conn, "QUIT")
+		expect(t, read, "221 ")
+		closed(t, read)
+	})
+	t.Run("reject ends a client that never sends QUIT", func(t *testing.T) {
+		t.Parallel()
+		conn, read := dial(t, smtp.FilterActionReject)
+		expect(t, read, "554 ") // counts as the first error
+		for range smtp.MaxErrors - 1 {
+			send(t, conn, "NOOP")
+			expect(t, read, "503 ")
+		}
+		send(t, conn, "NOOP")
+		expect(t, read, "503 ")
+		expect(t, read, "421 ")
+		closed(t, read)
+	})
+	for _, action := range []string{smtp.FilterActionTempfail, smtp.FilterActionDiscard} {
+		t.Run(action+" is 421", func(t *testing.T) {
+			t.Parallel()
+			_, read := dial(t, action)
+			expect(t, read, "421 4.7.0")
+			closed(t, read)
+		})
+	}
+}
+
+// RFC 5321 7.8: a repeated recipient is taken once, as Postfix's duplicate filter does. Before: 1000
+// RCPT of one address queued 1000 copies of a message the send limit counts once.
+func TestRFC5321DuplicateRecipientsOnce(t *testing.T) {
+	t.Parallel()
+	conn, read, queue := submissionSessionQueue(t)
+	send(t, conn, "MAIL FROM:<alice@localhost>")
+	expect(t, read, "250")
+	for range 3 {
+		send(t, conn, "RCPT TO:<bob@example.org>")
+		expect(t, read, "250 ")
+	}
+	send(t, conn, "RCPT TO:<Bob@example.org>") // local parts are case-sensitive (2.4): another mailbox
+	expect(t, read, "250 ")
+	send(t, conn, "DATA")
+	expect(t, read, "354")
+	send(t, conn, "From: alice@localhost\r\nSubject: hi\r\n\r\nbody\r\n.")
+	expect(t, read, "250 ")
+	entries, err := queue.ListAll(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, e := range entries {
+		for _, r := range e.Msg.Recipients {
+			got = append(got, r.Address)
+		}
+	}
+	slices.Sort(got)
+	if want := []string{"Bob@example.org", "bob@example.org"}; !slices.Equal(got, want) {
+		t.Fatalf("queued recipients %q, want %q", got, want)
 	}
 }

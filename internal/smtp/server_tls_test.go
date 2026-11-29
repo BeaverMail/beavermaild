@@ -147,7 +147,8 @@ func TestImplicitTLSSilentClientCutOff(t *testing.T) {
 		t.Fatal(err)
 	}
 	inbox := mail.NewInbox(store, blob.NewFS(t.TempDir()+"/blobs"))
-	srv := smtp.NewServer(log.New("error"), "127.0.0.1:0", directory.NewLocal(store), inbox, nil, "", "", smtp.Options{Certs: certs, ReadTimeout: time.Second})
+	filter := &captureFilter{}
+	srv := smtp.NewServer(log.New("error"), "127.0.0.1:0", directory.NewLocal(store), inbox, nil, "", "", smtp.Options{Certs: certs, ReadTimeout: time.Second, Filter: filter})
 	sctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	go func() { _ = srv.ServeTLSListener(sctx, tlsLn) }()
@@ -163,5 +164,11 @@ func TestImplicitTLSSilentClientCutOff(t *testing.T) {
 	var ne net.Error
 	if errors.As(err, &ne) && ne.Timeout() {
 		t.Fatalf("silent TLS client still connected after %v (read timeout 1s)", time.Since(start).Round(time.Second))
+	}
+	// The handshake comes first: no PTR, ASN or connect filter for a client that never finishes it.
+	filter.mu.Lock()
+	defer filter.mu.Unlock()
+	if len(filter.reqs) != 0 {
+		t.Fatalf("filter called %d times before the TLS handshake", len(filter.reqs))
 	}
 }

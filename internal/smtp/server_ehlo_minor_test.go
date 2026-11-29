@@ -124,7 +124,21 @@ func TestSMTPVRFYEnabled(t *testing.T) {
 	t.Cleanup(func() { _ = store.Close() })
 
 	dir := directory.NewLocal(store)
-	if _, err := directory.SeedDev(ctx, dir); err != nil {
+	alice, err := directory.SeedDev(ctx, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := dir.CreateAlias(ctx, "localhost", "team", []string{"alice@localhost"}); err != nil {
+		t.Fatal(err)
+	}
+	bob, err := dir.CreateAccountRole(ctx, alice.DomainID, "bob", "pw", directory.RoleUser)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := dir.CreateAlias(ctx, "localhost", "idle", []string{"bob@localhost"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := dir.SetActive(ctx, bob.ID, false); err != nil {
 		t.Fatal(err)
 	}
 	blobs := blob.NewFS(t.TempDir() + "/blobs")
@@ -169,6 +183,13 @@ func TestSMTPVRFYEnabled(t *testing.T) {
 	expect(t, read, "250 2.1.5")
 	send(t, conn, "VRFY nobody@localhost")
 	expect(t, read, "550 5.1.1")
+	// RFC 5321 7.3: an alias RCPT accepts verifies too. Before: 550, from a lookup of mailboxes only.
+	send(t, conn, "VRFY team@localhost")
+	expect(t, read, "250 2.1.5 <team@localhost>")
+	send(t, conn, "VRFY postmaster@localhost") // no mailbox: the admins take it (4.5.1), as on RCPT
+	expect(t, read, "250 2.1.5 <postmaster@localhost>")
+	send(t, conn, "VRFY idle@localhost") // an alias of inactive accounts only: as RCPT
+	expect(t, read, "550 5.1.1 User inactive")
 	// RFC 6531 3.7.4.2: the SMTPUTF8 parameter is accepted; a UTF-8 mailbox needs it (550 5.6.8).
 	for _, st := range []struct{ send, want string }{
 		{"VRFY <alice@localhost> SMTPUTF8", "250 2.1.5 <alice@localhost>"},
@@ -178,6 +199,12 @@ func TestSMTPVRFYEnabled(t *testing.T) {
 		send(t, conn, st.send)
 		expect(t, read, st.want)
 	}
+	// A catch-all takes any address of its domain, so VRFY verifies any (RFC 5321 7.3, as RCPT).
+	if _, err := dir.UpdateDomainWithOpts(ctx, "localhost", directory.DomainCreateOpts{CatchAllLocal: "alice"}); err != nil {
+		t.Fatal(err)
+	}
+	send(t, conn, "VRFY nobody@localhost")
+	expect(t, read, "250 2.1.5 <nobody@localhost>")
 }
 
 func TestSMTPRejectFutureReleaseHold(t *testing.T) {
