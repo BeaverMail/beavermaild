@@ -43,8 +43,23 @@ func TestDeliverMXPermanentStops(t *testing.T) {
 	if !errors.As(err, &re) || re.Code != 550 {
 		t.Fatalf("got %v", err)
 	}
+	// The code once, with the MX and the command it answered.
+	if got := err.Error(); got != "smtp: [127.0.0.1]: RCPT: 550 5.1.1 unknown" {
+		t.Fatalf("error text %q", got)
+	}
 	if second.accepted() {
 		t.Fatal("second mx should not be tried on 550")
+	}
+}
+
+// With PIPELINING the replies are read after all the commands are sent: each still names its command.
+func TestDeliverMXPipelinedRefusalNamesCommand(t *testing.T) {
+	t.Parallel()
+	mx := startMockMX(t, mxScript{onRCPT: "550 Unrouteable address\r\n", pipelining: true})
+	t.Cleanup(mx.close)
+	_, err := deliverMX(context.Background(), []string{mx.addr}, "a@b.c", "x@y.z", mail.OutboundBytes([]byte("hi\r\n")), ClientOptions{})
+	if err == nil || err.Error() != "smtp: [127.0.0.1]: RCPT: 550 Unrouteable address" {
+		t.Fatalf("got %v", err)
 	}
 }
 
@@ -196,6 +211,7 @@ func TestDeliverMXEnforceBadCertificateTriesNext(t *testing.T) {
 type mxScript struct {
 	onRCPT            string
 	advertiseSTARTTLS bool
+	pipelining        bool        // advertise PIPELINING: the client sends MAIL, RCPT and DATA in one go
 	tls               *tls.Config // STARTTLS really upgrades with this config (nil: 220 and stay plain)
 	startTLSReply     string      // reply refusing STARTTLS (the session stays in clear)
 	startTLSInject    string      // sent in clear in the same write as the 220 (response injection)
@@ -238,9 +254,12 @@ func startMockMX(t *testing.T, script mxScript) *mockMX {
 			line = strings.TrimSpace(line)
 			switch {
 			case strings.HasPrefix(line, "EHLO"):
-				if script.advertiseSTARTTLS {
+				switch {
+				case script.advertiseSTARTTLS:
 					writeSMTP(conn, "250-mx.test\r\n250-STARTTLS\r\n250 OK\r\n")
-				} else {
+				case script.pipelining:
+					writeSMTP(conn, "250-mx.test\r\n250-PIPELINING\r\n250 OK\r\n")
+				default:
 					writeSMTP(conn, "250-mx.test\r\n250 OK\r\n")
 				}
 			case strings.HasPrefix(line, "STARTTLS") && script.startTLSReply != "":

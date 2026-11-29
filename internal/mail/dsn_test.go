@@ -35,7 +35,9 @@ func TestBuildDSNMultipart(t *testing.T) {
 		Ret:         RetFull,
 		Action:      DSNActionFailed,
 		Status:      "5.1.1",
-		Diagnostic:  "550 user unknown",
+		Diagnostic:  "smtp: mx.example.org: RCPT: 550 user unknown",
+		RemoteMTA:   "mx.example.org",
+		RemoteReply: "550 user unknown",
 		QueueID:     42,
 		OriginalRaw: raw,
 	})
@@ -47,7 +49,9 @@ func TestBuildDSNMultipart(t *testing.T) {
 		"Status: 5.1.1",
 		"Original-Envelope-Id: env-1",
 		"Final-Recipient: rfc822; bad@example.org",
-		"550 user unknown",
+		"Remote-MTA: dns; mx.example.org\r\n",
+		"Diagnostic-Code: smtp; 550 user unknown\r\n",
+		"RCPT: 550 user unknown", // the reason in the text part
 		"From: a@b",
 		"body",
 	} {
@@ -101,9 +105,11 @@ func TestBuildDSNNoFieldInjection(t *testing.T) {
 	out := string(BuildDSN(DSNBuildOpts{
 		ReturnPath: "a@example.org\r\nBcc: x@example.org", FinalRcpt: "b@example.net",
 		Envid: "e\nX-Env: 1", Orcpt: "rfc822;c@example.net\rX-Orcpt: 1", Action: DSNActionFailed,
-		Diagnostic: "550 no such user\rX-Injected: diag\nFinal-Recipient: rfc822; forged@example.org",
+		Diagnostic:  "550 no such user\rX-Injected: diag\nFinal-Recipient: rfc822; forged@example.org",
+		RemoteReply: "550 no such user\rX-Reply: diag\nFinal-Recipient: rfc822; forged@example.org",
+		RemoteMTA:   "mx.example.org\r\nX-Mta: 1",
 	}))
-	for _, forged := range []string{"\nFinal-Recipient: rfc822; forged", "\nX-Injected", "\nBcc:", "\nX-Env", "\nX-Orcpt", "\rX-"} {
+	for _, forged := range []string{"\nFinal-Recipient: rfc822; forged", "\nX-Injected", "\nX-Reply", "\nX-Mta", "\nBcc:", "\nX-Env", "\nX-Orcpt", "\rX-"} {
 		if strings.Contains(out, forged) {
 			t.Fatalf("injected %q in:\n%s", forged, out)
 		}
@@ -177,6 +183,7 @@ func TestDSNLinesFitSMTP(t *testing.T) {
 			Envid: strings.Repeat("e", 100),
 			Ret:   RetFull, Action: action, Status: "5.1.1",
 			Diagnostic:  "550 5.1.1 " + strings.Repeat("d", 4086),
+			RemoteReply: "550 5.1.1 " + strings.Repeat("d", 4086),
 			OriginalRaw: raw, Hostname: "mx.example.net",
 		})
 		if n := longestLine(dsn); n > MaxLineOctets {
@@ -197,5 +204,30 @@ func TestDSNLinesFitSMTP(t *testing.T) {
 		Action: DSNActionFailed, Status: "5.6.0", Diagnostic: ErrNUL.Error(), OriginalRaw: nul, Hostname: "mx.example.net"})
 	if !smtpText(dsn) {
 		t.Error("original with a NUL: the notification carries it")
+	}
+}
+
+// RFC 3464 2.1: message/delivery-status is US-ASCII; a remote reply in UTF-8 (or raw 8-bit) is
+// folded there and kept whole in the UTF-8 text part. A global notification keeps it as is.
+func TestBuildDSNRemoteReplyASCII(t *testing.T) {
+	opts := DSNBuildOpts{ReturnPath: "a@example.org", FinalRcpt: "b@example.net", Action: DSNActionFailed,
+		Diagnostic: "550 utente sconosciuto è", RemoteMTA: "mx.example.net", RemoteReply: "550 utente sconosciuto è\xff"}
+	s := string(BuildDSN(opts))
+	i := strings.Index(s, "Content-Type: message/delivery-status")
+	if i < 0 {
+		t.Fatalf("no delivery-status part:\n%s", s)
+	}
+	status := s[i:]
+	status = status[:strings.Index(status, "\r\n--")]
+	if !strings.Contains(status, "Diagnostic-Code: smtp; 550 utente sconosciuto ??\r\n") || !printableASCII(strings.ReplaceAll(status, "\r\n", "")) {
+		t.Fatalf("delivery-status not ASCII:\n%q", status)
+	}
+	if !strings.Contains(s, "550 utente sconosciuto è") {
+		t.Fatalf("text part lost the reply:\n%s", s)
+	}
+
+	opts.FinalRcpt = "bé@example.net" // internationalized: message/global-delivery-status
+	if s := string(BuildDSN(opts)); !strings.Contains(s, "Diagnostic-Code: smtp; 550 utente sconosciuto è") {
+		t.Fatalf("global notification folded the reply:\n%s", s)
 	}
 }

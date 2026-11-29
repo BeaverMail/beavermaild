@@ -240,6 +240,16 @@ func unhex(c byte) byte {
 
 // printableASCII reports whether s is printable US-ASCII (graphic and space), what ENVID and
 // ORCPT must decode to (RFC 3461 4.2, 4.4): nothing that could break a notification line.
+// asciiOnly replaces every non-ASCII character of s with '?'.
+func asciiOnly(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r > '~' {
+			return '?'
+		}
+		return r
+	}, s)
+}
+
 func printableASCII(s string) bool {
 	for i := 0; i < len(s); i++ {
 		if s[i] < ' ' || s[i] > '~' {

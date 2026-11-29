@@ -20,11 +20,11 @@ type stubRemote struct {
 	ok  bool
 }
 
-func (s stubRemote) DeliverRemote(ctx context.Context, mailFrom, rcptTo string, _ *mail.Outbound, _ *mail.RelayDSN) (string, error) {
+func (s stubRemote) DeliverRemote(ctx context.Context, mailFrom, rcptTo string, _ *mail.Outbound, _ *mail.RelayDSN) (mail.RemoteReply, error) {
 	if s.ok {
-		return "250 OK", nil
+		return mail.RemoteReply{Host: "mx.example.com", Reply: "250 OK"}, nil
 	}
-	return "", s.err
+	return mail.RemoteReply{}, s.err
 }
 
 func TestWorkerPermanentFailDSN(t *testing.T) {
@@ -58,7 +58,7 @@ func TestWorkerPermanentFailDSN(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	remote := stubRemote{err: &smtp.ResponseError{Code: 550, Line: "5.1.1 user unknown"}}
+	remote := stubRemote{err: &smtp.ResponseError{Code: 550, Line: "550 5.1.1 user unknown", Host: "mx.example.com", Cmd: "RCPT"}}
 	policy := mail.TestQueuePolicy()
 	policy.DelayNotifyAfter = 0
 	w := mail.NewWorker(log.New("error"), queue, inbox, dir, remote, nil, policy)
@@ -77,6 +77,10 @@ func TestWorkerPermanentFailDSN(t *testing.T) {
 	}
 	if !strings.Contains(string(body), "multipart/report") || !strings.Contains(string(body), "Action: failed") {
 		t.Fatalf("body %q", body)
+	}
+	// RFC 3464 2.3.5, 2.3.6: the host in Remote-MTA, the reply alone in Diagnostic-Code.
+	if !strings.Contains(string(body), "Remote-MTA: dns; mx.example.com\r\nDiagnostic-Code: smtp; 550 5.1.1 user unknown\r\n") || !strings.Contains(string(body), "Status: 5.1.1") {
+		t.Fatalf("diagnostic or status not the remote reply: %q", body)
 	}
 }
 
@@ -111,7 +115,7 @@ func TestWorkerNotifyNeverNoDSN(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	remote := stubRemote{err: &smtp.ResponseError{Code: 550, Line: "nope"}}
+	remote := stubRemote{err: &smtp.ResponseError{Code: 550, Line: "550 nope"}}
 	w := mail.NewWorker(log.New("error"), queue, inbox, dir, remote, nil, mail.TestQueuePolicy())
 	w.ProcessOnce(ctx)
 
@@ -174,6 +178,10 @@ func TestWorkerSuccessDSN(t *testing.T) {
 	if !strings.Contains(string(body), "Action: relayed") {
 		t.Fatalf("body %q", body)
 	}
+	// RFC 3464 2.3.5, 2.3.6: the host in Remote-MTA, the reply alone in Diagnostic-Code.
+	if !strings.Contains(string(body), "Remote-MTA: dns; mx.example.com\r\nDiagnostic-Code: smtp; 250 OK\r\n") {
+		t.Fatalf("remote fields: %q", body)
+	}
 }
 
 func TestWorkerDelayDSN(t *testing.T) {
@@ -207,7 +215,7 @@ func TestWorkerDelayDSN(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	remote := stubRemote{err: &smtp.ResponseError{Code: 451, Line: "try later"}}
+	remote := stubRemote{err: &smtp.ResponseError{Code: 451, Line: "451 try later"}}
 	policy := mail.TestQueuePolicy()
 	policy.DelayNotifyAfter = 0
 	w := mail.NewWorker(log.New("error"), queue, inbox, dir, remote, nil, policy)
@@ -376,6 +384,10 @@ func TestWorkerDNSPermanentFailDSN(t *testing.T) {
 	if !strings.Contains(string(body), "Action: failed") {
 		t.Fatalf("body %q", body)
 	}
+	// No SMTP reply to quote: the reason is only in the text part (RFC 3464 2.3.6).
+	if s := string(body); strings.Contains(s, "Diagnostic-Code:") || strings.Contains(s, "Remote-MTA:") || !strings.Contains(s, "no such host") {
+		t.Fatalf("body %q", body)
+	}
 }
 
 // Finished entries stay listed with the accepting server's reply, then are purged after KeepCompleted.
@@ -417,7 +429,7 @@ func TestWorkerKeepsCompletedThenPurges(t *testing.T) {
 		t.Fatalf("completed entry not kept: %+v", all)
 	}
 	rcpt := all[0].Msg.Recipients[0]
-	if mail.RecipientStatus(rcpt) != "delivered" || rcpt.LastDiag != "250 OK" {
+	if mail.RecipientStatus(rcpt) != "delivered" || rcpt.LastDiag != "mx.example.com: 250 OK" {
 		t.Fatalf("rcpt %+v", rcpt)
 	}
 

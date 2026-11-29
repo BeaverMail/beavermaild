@@ -119,7 +119,7 @@ func SendReply(ctx context.Context, addr, mailFrom, rcptTo string, data []byte, 
 
 // SendMessage is SendReply for a message streamed from its source (BDAT and SIZE use its wire
 // form, see mail.Outbound).
-func SendMessage(ctx context.Context, addr, mailFrom, rcptTo string, msg *mail.Outbound, opts ClientOptions) (string, error) {
+func SendMessage(ctx context.Context, addr, mailFrom, rcptTo string, msg *mail.Outbound, opts ClientOptions) (reply string, err error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
@@ -150,10 +150,13 @@ func SendMessage(ctx context.Context, addr, mailFrom, rcptTo string, msg *mail.O
 	// name): they go on as received over 8BITMIME, as Postfix and Exim do.
 	mustUTF8 := addressNeedsUTF8(mailFrom) || addressNeedsUTF8(rcptTo) || headersUTF8 && opts.DSN != nil && opts.DSN.SMTPUTF8
 
-	host, _, err := net.SplitHostPort(addr)
-	if err != nil {
-		host = addr
-	}
+	host := hostOf(addr)
+	defer func() {
+		var re *ResponseError
+		if errors.As(err, &re) {
+			re.Host = host
+		}
+	}()
 
 	dialer := net.Dialer{Timeout: clientDialTimeout}
 	if opts.RejectPrivate {
@@ -304,21 +307,22 @@ func sendPipelined(conn net.Conn, r *bufio.Reader, mailLine, rcptLine string, ms
 			return "", err
 		}
 	}
-	if err := expectCode(r, 250); err != nil {
+	if err := tagReply(expectCode(r, 250), "MAIL"); err != nil {
 		return "", err
 	}
-	if err := expectCode(r, 250); err != nil {
+	if err := tagReply(expectCode(r, 250), "RCPT"); err != nil {
 		return "", err
 	}
-	if !useBDAT {
-		if err := expectCode(r, 354); err != nil {
-			return "", err
-		}
-		if err := writeDATABody(conn, msg); err != nil {
-			return "", err
-		}
+	if useBDAT {
+		return finishMessage(conn, r, "BDAT")
 	}
-	return finishMessage(conn, r)
+	if err := tagReply(expectCode(r, 354), "DATA"); err != nil {
+		return "", err
+	}
+	if err := writeDATABody(conn, msg); err != nil {
+		return "", err
+	}
+	return finishMessage(conn, r, "DATA")
 }
 
 func sendBody(conn net.Conn, r *bufio.Reader, msg *mail.Outbound, caps clientCaps) (string, error) {
@@ -326,21 +330,21 @@ func sendBody(conn net.Conn, r *bufio.Reader, msg *mail.Outbound, caps clientCap
 		if err := writeBDATChunk(conn, msg); err != nil {
 			return "", err
 		}
-	} else {
-		if err := cmd(conn, r, "DATA", 354); err != nil {
-			return "", err
-		}
-		if err := writeDATABody(conn, msg); err != nil {
-			return "", err
-		}
+		return finishMessage(conn, r, "BDAT")
 	}
-	return finishMessage(conn, r)
+	if err := cmd(conn, r, "DATA", 354); err != nil {
+		return "", err
+	}
+	if err := writeDATABody(conn, msg); err != nil {
+		return "", err
+	}
+	return finishMessage(conn, r, "DATA")
 }
 
-// finishMessage reads the server's verdict on the message body, then quits.
-func finishMessage(conn net.Conn, r *bufio.Reader) (string, error) {
+// finishMessage reads the server's verdict on the message body (sent with verb), then quits.
+func finishMessage(conn net.Conn, r *bufio.Reader, verb string) (string, error) {
 	reply, err := expectReply(r, 250)
-	if err != nil {
+	if err = tagReply(err, verb); err != nil {
 		return "", err
 	}
 	_ = cmd(conn, r, "QUIT", 221)
@@ -438,7 +442,8 @@ func ehlo(conn net.Conn, r *bufio.Reader, name string) (clientCaps, error) {
 	if _, err := fmt.Fprintf(conn, "EHLO %s\r\n", name); err != nil {
 		return clientCaps{}, err
 	}
-	return readEHLOCaps(r)
+	caps, err := readEHLOCaps(r)
+	return caps, tagReply(err, "EHLO")
 }
 
 func readEHLOCaps(r *bufio.Reader) (clientCaps, error) {
@@ -510,7 +515,16 @@ func cmd(conn net.Conn, r *bufio.Reader, line string, want int) error {
 	if err := writeLine(conn, line); err != nil {
 		return err
 	}
-	return expectCode(r, want)
+	return tagReply(expectCode(r, want), strings.Fields(line)[0]) // the verb only: AUTH carries credentials
+}
+
+// tagReply records on a refused reply the command it answered.
+func tagReply(err error, verb string) error {
+	var re *ResponseError
+	if errors.As(err, &re) && re.Cmd == "" {
+		re.Cmd = verb
+	}
+	return err
 }
 
 func expectCode(r *bufio.Reader, want int) error {

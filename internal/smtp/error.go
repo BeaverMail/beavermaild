@@ -3,19 +3,35 @@ package smtp
 
 import (
 	"errors"
-	"fmt"
 	"net"
 	"strings"
+
+	"github.com/BeaverMail/beavermaild/internal/mail"
 )
 
 // ResponseError is an SMTP reply code from the peer.
 type ResponseError struct {
 	Code int
-	Line string
+	Line string // final reply line as received, code included ("550 5.1.1 user unknown")
+	Host string // server that replied, set by SendMessage
+	Cmd  string // command the reply answered ("RCPT"), "" for the greeting
 }
 
+// Error reads "smtp: mx.example.net: RCPT: 550 5.1.1 user unknown": who refused, and at which step.
 func (e *ResponseError) Error() string {
-	return fmt.Sprintf("smtp: %d %s", e.Code, e.Line)
+	s := "smtp: "
+	if e.Host != "" {
+		s += e.Host + ": "
+	}
+	if e.Cmd != "" {
+		s += e.Cmd + ": "
+	}
+	return s + e.Line
+}
+
+// RemoteReply is the server and its reply alone, for a DSN's Remote-MTA and Diagnostic-Code.
+func (e *ResponseError) RemoteReply() mail.RemoteReply {
+	return mail.RemoteReply{Host: e.Host, Reply: e.Line}
 }
 
 // Temporary reports a 4xx reply (retry later).

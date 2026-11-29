@@ -21,7 +21,9 @@ type DSNBuildOpts struct {
 	Ret         RetMode
 	Action      DSNAction
 	Status      string
-	Diagnostic  string
+	Diagnostic  string // human-readable reason, for the text part
+	RemoteMTA   string // host of the remote server that replied (Remote-MTA, RFC 3464 2.3.5)
+	RemoteReply string // its SMTP reply line, the only content of Diagnostic-Code (RFC 3464 2.3.6)
 	QueueID     uint32
 	OriginalRaw []byte
 	HeaderOnly  bool   // OriginalRaw is only the header block of the message
@@ -52,11 +54,17 @@ func BuildDSN(opts DSNBuildOpts) []byte {
 	opts.ReturnPath, opts.FinalRcpt = dsnText(opts.ReturnPath), dsnText(opts.FinalRcpt)
 	opts.Orcpt, opts.Envid = dsnText(opts.Orcpt), dsnText(opts.Envid)
 	opts.Status, opts.Diagnostic = dsnText(opts.Status), clipUTF8(dsnText(opts.Diagnostic), maxDSNDiagnostic)
+	opts.RemoteMTA, opts.RemoteReply = dsnText(opts.RemoteMTA), clipUTF8(dsnText(opts.RemoteReply), maxDSNDiagnostic)
 	// RFC 6533: the notification of an internationalized message (UTF-8 addresses or header
 	// fields) uses the message/global* types.
 	global := !printableASCII(opts.ReturnPath) || !printableASCII(opts.FinalRcpt) ||
 		!printableASCII(OrcptText(opts.Orcpt, true)) || Has8BitHeaders(opts.OriginalRaw) ||
 		opts.HeaderOnly && opts.HeaderUTF8
+	if !global {
+		// RFC 3464 2.1: message/delivery-status is US-ASCII, the remote reply may not be; it stays
+		// whole in the text part (UTF-8) and in the queue entry.
+		opts.RemoteMTA, opts.RemoteReply = asciiOnly(opts.RemoteMTA), asciiOnly(opts.RemoteReply)
+	}
 	boundary := dsnBoundary()
 	subjectAction := dsnSubjectAction(opts.Action)
 	human := dsnHumanText(opts)
@@ -139,18 +147,6 @@ func BuildDSN(opts DSNBuildOpts) []byte {
 	return []byte(b.String())
 }
 
-// BuildExpireBounce returns a failure DSN for an expired queue entry.
-func BuildExpireBounce(returnPath, failedRcpt string, queueID uint32) []byte {
-	return BuildDSN(DSNBuildOpts{
-		ReturnPath: returnPath,
-		FinalRcpt:  failedRcpt,
-		Action:     DSNActionFailed,
-		Status:     "5.4.7",
-		Diagnostic: "delivery time expired",
-		QueueID:    queueID,
-	})
-}
-
 func dsnSubjectAction(action DSNAction) string {
 	switch action {
 	case DSNActionDelivered:
@@ -225,10 +221,12 @@ func dsnStatusPart(opts DSNBuildOpts, host string, global bool) string {
 		}
 	}
 	b.WriteString("\r\n")
-	if opts.Diagnostic != "" {
-		b.WriteString("Diagnostic-Code: smtp; ")
-		b.WriteString(opts.Diagnostic)
-		b.WriteString("\r\n")
+	if opts.RemoteMTA != "" {
+		b.WriteString("Remote-MTA: dns; " + opts.RemoteMTA + "\r\n")
+	}
+	// Only a remote SMTP reply: our own reasons (expiry, network, content) are in the text part.
+	if opts.RemoteReply != "" {
+		b.WriteString("Diagnostic-Code: smtp; " + opts.RemoteReply + "\r\n")
 	}
 	return b.String()
 }

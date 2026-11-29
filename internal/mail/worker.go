@@ -18,11 +18,21 @@ import (
 
 // RemoteDeliverer submits mail to remote recipients (relay or MX).
 type RemoteDeliverer interface {
-	// DeliverRemote returns the accepting server's reply on success.
+	// DeliverRemote returns the accepting server and its reply on success.
 	// dsn carries the recipient's DSN parameters to a next hop that supports DSN (nil for a
 	// notification, which is sent without them).
-	DeliverRemote(ctx context.Context, mailFrom, rcptTo string, msg *Outbound, dsn *RelayDSN) (string, error)
+	DeliverRemote(ctx context.Context, mailFrom, rcptTo string, msg *Outbound, dsn *RelayDSN) (RemoteReply, error)
 }
+
+// RemoteReply is a remote server's answer: the host that gave it and the reply line as received
+// ("250 2.0.0 OK"). A DSN reports them as Remote-MTA and Diagnostic-Code (RFC 3464 2.3.5, 2.3.6).
+type RemoteReply struct {
+	Host  string
+	Reply string
+}
+
+// String is the delivery record kept on the recipient: "mx.example.net: 250 OK".
+func (r RemoteReply) String() string { return r.Host + ": " + r.Reply }
 
 // OutboundSigner adds DKIM signatures before remote delivery.
 type OutboundSigner interface {
@@ -244,7 +254,7 @@ func (w *Worker) deliverEntry(ctx context.Context, e QueueEntry) error {
 			rcpt.LastDiag = err.Error()
 			if deliveryPermanent(err) {
 				MarkPermanentFail(&msg, i)
-				w.maybeSendDSN(ctx, e.ID, msg, *rcpt, out, DSNActionFailed, err)
+				w.maybeSendDSN(ctx, e.ID, msg, *rcpt, out, DSNActionFailed, RemoteReply{}, err)
 			} else {
 				ScheduleNextRetry(&msg, i, w.policy, now)
 				if w.maybeSendDelayDSN(ctx, e.ID, msg, i, out, created, now, err) {
@@ -255,16 +265,20 @@ func (w *Worker) deliverEntry(ctx context.Context, e QueueEntry) error {
 			changed = true
 			continue
 		}
-		rcpt.LastDiag = reply
+		if isLocal {
+			rcpt.LastDiag = "delivered to local mailbox"
+		} else {
+			rcpt.LastDiag = reply.String()
+		}
 		MarkDelivered(&msg, i)
 		// RFC 3461 5.2: delivered here → "delivered"; passed to a server that took the DSN
 		// parameters → it reports; passed to one without DSN → "relayed" (only for SUCCESS).
 		switch {
 		case isLocal:
-			w.maybeSendDSN(ctx, e.ID, msg, *rcpt, out, DSNActionDelivered, nil)
+			w.maybeSendDSN(ctx, e.ID, msg, *rcpt, out, DSNActionDelivered, RemoteReply{}, nil)
 		case dsn.Passed:
 		default:
-			w.maybeSendDSN(ctx, e.ID, msg, *rcpt, out, DSNActionRelayed, nil)
+			w.maybeSendDSN(ctx, e.ID, msg, *rcpt, out, DSNActionRelayed, reply, nil)
 		}
 		changed = true
 	}
@@ -290,7 +304,7 @@ func (w *Worker) expireEntry(ctx context.Context, e QueueEntry) error {
 		}
 		msg.Recipients[i].LastDiag = "delivery time expired"
 		if returnPath != "" {
-			w.maybeSendDSN(ctx, e.ID, msg, msg.Recipients[i], out, DSNActionFailed, fmt.Errorf("delivery time expired"))
+			w.maybeSendDSN(ctx, e.ID, msg, msg.Recipients[i], out, DSNActionFailed, RemoteReply{}, fmt.Errorf("delivery time expired"))
 		}
 		MarkPermanentFail(&msg, i)
 	}
@@ -305,11 +319,13 @@ func (w *Worker) maybeSendDelayDSN(ctx context.Context, queueID uint32, msg stor
 	if w.policy.DelayNotifyAfter > 0 && now.Sub(created) < w.policy.DelayNotifyAfter {
 		return false
 	}
-	w.maybeSendDSN(ctx, queueID, msg, rcpt, out, DSNActionDelayed, err)
+	w.maybeSendDSN(ctx, queueID, msg, rcpt, out, DSNActionDelayed, RemoteReply{}, err)
 	return true
 }
 
-func (w *Worker) maybeSendDSN(ctx context.Context, queueID uint32, msg storage.QueueMessage, rcpt storage.QueueRecipient, out *Outbound, action DSNAction, err error) {
+// maybeSendDSN notifies the return path of the outcome for rcpt: remote is the server that took the
+// message, err the failure; a failure from a remote reply carries its own (ResponseError).
+func (w *Worker) maybeSendDSN(ctx context.Context, queueID uint32, msg storage.QueueMessage, rcpt storage.QueueRecipient, out *Outbound, action DSNAction, remote RemoteReply, err error) {
 	returnPath := strings.TrimSpace(msg.ReturnPath)
 	if returnPath == "" {
 		return
@@ -325,6 +341,10 @@ func (w *Worker) maybeSendDSN(ctx context.Context, queueID uint32, msg storage.Q
 	if diag == "" && err != nil {
 		diag = err.Error()
 	}
+	var replied interface{ RemoteReply() RemoteReply }
+	if errors.As(err, &replied) {
+		remote = replied.RemoteReply()
+	}
 	status := dsnStatusFor(action, err)
 	original, headerOnly := dsnOriginal(out)
 	opts := DSNBuildOpts{
@@ -336,6 +356,8 @@ func (w *Worker) maybeSendDSN(ctx context.Context, queueID uint32, msg storage.Q
 		Action:      action,
 		Status:      status,
 		Diagnostic:  diag,
+		RemoteMTA:   remote.Host,
+		RemoteReply: remote.Reply,
 		QueueID:     queueID,
 		OriginalRaw: original,
 		HeaderOnly:  headerOnly,
@@ -409,29 +431,28 @@ func (w *Worker) deliverBounce(ctx context.Context, returnPath string, raw []byt
 	return err
 }
 
-// deliverTo returns a short delivery record on success (local mailbox or the remote server's reply)
-// and whether it was delivered here. For a remote delivery, dsn records whether the next hop took
-// the DSN parameters.
-func (w *Worker) deliverTo(ctx context.Context, returnPath, rcpt string, out *Outbound, storeLocal func() (StoredBlob, error), dsn *RelayDSN) (reply string, local bool, err error) {
+// deliverTo returns, on success, the remote server's reply or whether it was delivered here. For a
+// remote delivery, dsn records whether the next hop took the DSN parameters.
+func (w *Worker) deliverTo(ctx context.Context, returnPath, rcpt string, out *Outbound, storeLocal func() (StoredBlob, error), dsn *RelayDSN) (reply RemoteReply, local bool, err error) {
 	acc, _, err := w.dir.ResolveEmail(ctx, rcpt)
 	if err == nil {
 		if !acc.Active {
-			return "", false, directory.ErrInactive
+			return RemoteReply{}, false, directory.ErrInactive
 		}
 		b, err := storeLocal()
 		if err != nil {
-			return "", false, err
+			return RemoteReply{}, false, err
 		}
 		if _, err = w.inbox.DeliverBlob(ctx, acc.ID, b); err != nil {
-			return "", false, err
+			return RemoteReply{}, false, err
 		}
-		return "delivered to local mailbox", true, nil
+		return RemoteReply{}, true, nil
 	}
 	if !errors.Is(err, directory.ErrNotFound) {
-		return "", false, err
+		return RemoteReply{}, false, err
 	}
 	if w.remote == nil {
-		return "", false, errors.New("mail: no remote delivery configured")
+		return RemoteReply{}, false, errors.New("mail: no remote delivery configured")
 	}
 	reply, err = w.remote.DeliverRemote(ctx, returnPath, rcpt, out, dsn)
 	return reply, false, err

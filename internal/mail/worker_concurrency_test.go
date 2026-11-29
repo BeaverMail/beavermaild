@@ -24,7 +24,7 @@ type stallRemote struct {
 	peak    int // highest stalled seen
 }
 
-func (r *stallRemote) DeliverRemote(ctx context.Context, _, rcptTo string, _ *mail.Outbound, _ *mail.RelayDSN) (string, error) {
+func (r *stallRemote) DeliverRemote(ctx context.Context, _, rcptTo string, _ *mail.Outbound, _ *mail.RelayDSN) (mail.RemoteReply, error) {
 	if strings.HasSuffix(rcptTo, "@tarpit.example") {
 		r.mu.Lock()
 		r.stalled++
@@ -37,12 +37,12 @@ func (r *stallRemote) DeliverRemote(ctx context.Context, _, rcptTo string, _ *ma
 		r.mu.Lock()
 		r.stalled--
 		r.mu.Unlock()
-		return "250 late", nil
+		return mail.RemoteReply{Reply: "250 late"}, nil
 	}
 	r.mu.Lock()
 	r.done = append(r.done, rcptTo)
 	r.mu.Unlock()
-	return "250 ok", nil
+	return mail.RemoteReply{Reply: "250 ok"}, nil
 }
 
 // A remote that stalls (a tarpit using the full RFC timeouts) must not hold back the rest of the queue.

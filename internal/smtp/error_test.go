@@ -37,23 +37,23 @@ func TestShouldTryNextMX(t *testing.T) {
 	if !shouldTryNextMX(dialErr) {
 		t.Fatal("dial should try next mx")
 	}
-	if shouldTryNextMX(&ResponseError{Code: 550, Line: "user unknown"}) {
+	if shouldTryNextMX(&ResponseError{Code: 550, Line: "550 user unknown"}) {
 		t.Fatal("550 should not try next mx")
 	}
-	if !shouldTryNextMX(&ResponseError{Code: 421, Line: "closing"}) {
+	if !shouldTryNextMX(&ResponseError{Code: 421, Line: "421 closing"}) {
 		t.Fatal("421 should try next mx")
 	}
-	if shouldTryNextMX(&ResponseError{Code: 451, Line: "try later"}) {
+	if shouldTryNextMX(&ResponseError{Code: 451, Line: "451 try later"}) {
 		t.Fatal("451 should not try next mx")
 	}
 }
 
 func TestResponseErrorDeliveryPermanent(t *testing.T) {
 	t.Parallel()
-	if !deliveryPermanent(&ResponseError{Code: 550, Line: "nope"}) {
+	if !deliveryPermanent(&ResponseError{Code: 550, Line: "550 nope"}) {
 		t.Fatal("550 permanent")
 	}
-	if deliveryPermanent(&ResponseError{Code: 451, Line: "later"}) {
+	if deliveryPermanent(&ResponseError{Code: 451, Line: "451 later"}) {
 		t.Fatal("451 transient")
 	}
 }

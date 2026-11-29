@@ -244,7 +244,7 @@ func TestWorkerDSNReturnLimit(t *testing.T) {
 		if _, err := queue.EnqueueDSN(ctx, env, raw); err != nil {
 			t.Fatal(err)
 		}
-		remote := stubRemote{err: &smtp.ResponseError{Code: 550, Line: "5.1.1 user unknown"}}
+		remote := stubRemote{err: &smtp.ResponseError{Code: 550, Line: "550 5.1.1 user unknown"}}
 		mail.NewWorker(log.New("error"), queue, inbox, dir, remote, nil, mail.TestQueuePolicy()).ProcessOnce(ctx)
 		msgs, err := inbox.List(ctx, acc.ID, mail.InboxMailboxID)
 		if err != nil || len(msgs) != 1 {

@@ -104,5 +104,9 @@ func TestWorkerExpireBouncesReturnPath(t *testing.T) {
 	if !strings.Contains(string(body), "remote@example.com") {
 		t.Fatalf("bounce body %q", body)
 	}
+	// Expiry is our own reason, not an SMTP reply: text part only (RFC 3464 2.3.6).
+	if s := string(body); strings.Contains(s, "Diagnostic-Code:") || !strings.Contains(s, "delivery time expired") {
+		t.Fatalf("bounce body %q", body)
+	}
 	_ = id
 }

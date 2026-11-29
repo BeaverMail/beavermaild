@@ -40,37 +40,37 @@ func (cfg RemoteConfig) tlsLevel(domain string) string {
 }
 
 // DeliverRemote submits mail using relay when set, otherwise MX lookup on rcptTo domain.
-// On success it returns "host: final server reply" for the delivery record.
-func DeliverRemote(ctx context.Context, cfg RemoteConfig, mailFrom, rcptTo string, msg *mail.Outbound) (string, error) {
+// On success it returns the server that took the message and its final reply.
+func DeliverRemote(ctx context.Context, cfg RemoteConfig, mailFrom, rcptTo string, msg *mail.Outbound) (mail.RemoteReply, error) {
 	if cfg.Relay != "" {
 		opts, err := relayOptionsForPolicy(ctx, cfg)
 		if err != nil {
-			return "", err
+			return mail.RemoteReply{}, err
 		}
 		reply, err := SendMessage(ctx, cfg.Relay, mailFrom, rcptTo, msg, opts)
 		if err != nil {
-			return "", err
+			return mail.RemoteReply{}, err
 		}
-		return cfg.Relay + ": " + reply, nil
+		return mail.RemoteReply{Host: hostOf(cfg.Relay), Reply: reply}, nil
 	}
 	domain, err := DomainFromAddress(rcptTo)
 	if err != nil {
-		return "", err
+		return mail.RemoteReply{}, err
 	}
 	var policy *mtasts.Policy
 	if cfg.MTASTS != nil {
 		policy, err = cfg.MTASTS.Policy(ctx, domain)
 		if err != nil {
-			return "", err
+			return mail.RemoteReply{}, err
 		}
 	}
 	hosts, err := LookupHosts(ctx, domain)
 	if err != nil {
-		return "", err
+		return mail.RemoteReply{}, err
 	}
 	hosts, err = filterMXForMTASTS(hosts, policy)
 	if err != nil {
-		return "", err
+		return mail.RemoteReply{}, err
 	}
 	return deliverMX(ctx, hosts, mailFrom, rcptTo, msg, mxOptionsForPolicy(cfg.MXOptions, policy, cfg.tlsLevel(domain), domain))
 }
@@ -146,7 +146,23 @@ func mxOptionsForPolicy(base ClientOptions, policy *mtasts.Policy, level, domain
 	return opts
 }
 
-func deliverMX(ctx context.Context, hosts []string, mailFrom, rcptTo string, msg *mail.Outbound, opts ClientOptions) (string, error) {
+// hostOf is addr without its port, an IP as an address literal (RFC 5321 4.1.3): "[192.0.2.1]".
+func hostOf(addr string) string {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		host = addr
+	}
+	switch ip := net.ParseIP(host); {
+	case ip == nil:
+		return host
+	case ip.To4() != nil:
+		return "[" + ip.String() + "]"
+	default:
+		return "[IPv6:" + ip.String() + "]"
+	}
+}
+
+func deliverMX(ctx context.Context, hosts []string, mailFrom, rcptTo string, msg *mail.Outbound, opts ClientOptions) (mail.RemoteReply, error) {
 	mxOpts := opts
 	if !mxOpts.OpportunisticSTARTTLS && !mxOpts.RequireTLS {
 		mxOpts.OpportunisticSTARTTLS = true
@@ -156,24 +172,24 @@ func deliverMX(ctx context.Context, hosts []string, mailFrom, rcptTo string, msg
 	for _, host := range hosts {
 		reply, err := SendMessage(ctx, host, mailFrom, rcptTo, msg, mxOpts)
 		if err == nil {
-			return host + ": " + reply, nil
+			return mail.RemoteReply{Host: hostOf(host), Reply: reply}, nil
 		}
 		allPrivate = allPrivate && errors.Is(err, errPrivateAddr)
 		if deliveryPermanent(err) {
-			return "", err
+			return mail.RemoteReply{}, err
 		}
 		if shouldTryNextMX(err) {
 			last = err
 			continue
 		}
-		return "", err
+		return mail.RemoteReply{}, err
 	}
 	if last != nil && allPrivate {
 		// Every MX is on our own network: retrying will not change the DNS answer we refuse.
-		return "", &DeliveryError{Err: last, Permanent: true}
+		return mail.RemoteReply{}, &DeliveryError{Err: last, Permanent: true}
 	}
 	if last != nil {
-		return "", last
+		return mail.RemoteReply{}, last
 	}
-	return "", fmt.Errorf("smtp: no MX hosts")
+	return mail.RemoteReply{}, fmt.Errorf("smtp: no MX hosts")
 }
