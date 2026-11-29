@@ -144,6 +144,19 @@ func TestDeliverMXOpportunisticTLSIgnoresCertificate(t *testing.T) {
 	}
 }
 
+// RFC 3207 6, STARTTLS response injection ("NO STARTTLS", USENIX Security 2021): replies an attacker
+// sends in clear with the 220 must never be read as replies inside TLS. Here an injected EHLO reply
+// with "SIZE 1" would make the client refuse the message as too large.
+func TestClientSTARTTLSResponseInjection(t *testing.T) {
+	t.Parallel()
+	mx := startMockMX(t, mxScript{advertiseSTARTTLS: true, tls: wrongNameTLS(t, tls.VersionTLS12, 0), startTLSInject: "250-mx.test\r\n250 SIZE 1\r\n"})
+	_, err := deliverMX(context.Background(), []string{mx.addr}, "a@b.c", "x@example.com", mail.OutboundBytes([]byte("hi\r\n")), mxOptionsForPolicy(ClientOptions{}, nil, "", "example.com"))
+	mx.close()
+	if err != nil {
+		t.Fatalf("plaintext injected after the 220 was read inside TLS: %v", err)
+	}
+}
+
 // RFC 8996 2-3: TLS 1.0 and 1.1 MUST NOT be negotiated, opportunistic TLS included. An MX that offers
 // nothing newer is unusable: the next MX is tried and the failure stays transient (never in clear).
 func TestDeliverMXRefusesTLS10(t *testing.T) {
@@ -185,6 +198,7 @@ type mxScript struct {
 	advertiseSTARTTLS bool
 	tls               *tls.Config // STARTTLS really upgrades with this config (nil: 220 and stay plain)
 	startTLSReply     string      // reply refusing STARTTLS (the session stays in clear)
+	startTLSInject    string      // sent in clear in the same write as the 220 (response injection)
 }
 
 type mockMX struct {
@@ -235,7 +249,7 @@ func startMockMX(t *testing.T, script mxScript) *mockMX {
 					return
 				}
 			case strings.HasPrefix(line, "STARTTLS"):
-				writeSMTP(conn, "220 ready\r\n")
+				writeSMTP(conn, "220 ready\r\n"+script.startTLSInject)
 				if script.tls != nil {
 					tc := tls.Server(conn, script.tls)
 					defer tc.Close()
