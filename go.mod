@@ -16,7 +16,7 @@ require filippo.io/edwards25519 v1.2.0 // indirect
 
 require (
 	github.com/dustin/go-humanize v1.1.0 // indirect
-	github.com/emersion/go-msgauth v0.7.0
+	github.com/emersion/go-msgauth v0.7.1
 	github.com/google/uuid v1.6.0 // indirect
 	github.com/klauspost/cpuid/v2 v2.4.2 // indirect
 	github.com/mattn/go-isatty v0.0.24 // indirect
@@ -33,6 +33,3 @@ require (
 	modernc.org/mathutil v1.7.1 // indirect
 	modernc.org/memory v1.13.1 // indirect
 )
-
-// Fork with linear header reading in dkim (quadratic in folded lines upstream), until a release has the fix.
-replace github.com/emersion/go-msgauth => github.com/BeaverMail/go-msgauth v0.7.1-beavermail.1

@@ -237,9 +237,9 @@ func TestDKIMKeyRecordBounded(t *testing.T) {
 	}
 }
 
-// Q1 (go-msgauth readHeader, fixed in the BeaverMail fork named in go.mod): verifying a message with a field
-// folded over many lines costs linear time. Upstream copies the field whole per continuation line:
-// 10000 lines took 24 ms, 40000 lines 0.5 s, seconds within the 1 MiB header any sender may send.
+// Q1 (go-msgauth readHeader, fixed in v0.7.1): verifying a message with a field folded over many
+// lines costs linear time. Before, each continuation line copied the whole field: 10000 lines took
+// 24 ms, 40000 lines 0.5 s, seconds within the 1 MiB header any sender may send.
 func TestReadHeaderFoldedLinear(t *testing.T) {
 	pub, _, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
