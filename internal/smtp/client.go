@@ -62,6 +62,8 @@ type ClientOptions struct {
 	// RejectPrivate refuses to connect to loopback, private, link-local or unspecified addresses (MX
 	// delivery: a remote domain must not make us talk to our own network).
 	RejectPrivate bool
+	// Network is the dial network: "tcp4" or "tcp6" keep the connection on one IP family; empty = "tcp".
+	Network string
 	// DSN carries the recipient's DSN parameters (RFC 3461 5.2.1); the client sets DSN.Passed when
 	// the server offered DSN and received them.
 	DSN *mail.RelayDSN
@@ -88,6 +90,13 @@ func relaySecurity(opts ClientOptions, preTLSCaps clientCaps, conn net.Conn) err
 		return errPlainAuth
 	}
 	return nil
+}
+
+func (o ClientOptions) dialNetwork() string {
+	if o.Network == "" {
+		return "tcp"
+	}
+	return o.Network
 }
 
 // errPrivateAddr: the target resolved to an address of our own network (see ClientOptions.RejectPrivate).
@@ -162,7 +171,7 @@ func SendMessage(ctx context.Context, addr, mailFrom, rcptTo string, msg *mail.O
 	if opts.RejectPrivate {
 		dialer.Control = security.RejectInternalDial
 	}
-	raw, err := dialer.DialContext(ctx, "tcp", addr)
+	raw, err := dialer.DialContext(ctx, opts.dialNetwork(), addr)
 	if err != nil {
 		return "", fmt.Errorf("smtp client dial: %w", err)
 	}

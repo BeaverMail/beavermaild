@@ -120,7 +120,7 @@ func probeMX(ctx context.Context, cfg RemoteConfig, to string) ProbeResult {
 	res.Steps = append(res.Steps, ProbeStep{Name: "mx_lookup", OK: true, Detail: strings.Join(hosts, ", ")})
 
 	// Connectivity only — skip MTA-STS HTTPS/DNS (can hang; not needed for a probe).
-	opts := mxOptionsForPolicy(ClientOptions{}, nil, cfg.tlsLevel(domain), dnsname.ToASCII(domain))
+	opts := mxOptionsForPolicy(ClientOptions{Network: cfg.MXOptions.Network}, nil, cfg.tlsLevel(domain), dnsname.ToASCII(domain))
 	var lastFail ProbeResult
 	for _, host := range hosts {
 		if err := ctx.Err(); err != nil {
@@ -173,7 +173,7 @@ func probeConnect(ctx context.Context, addr string, opts ClientOptions) (steps [
 		host = addr
 	}
 	dialer := net.Dialer{Timeout: probeDialTimeout}
-	raw, err := dialer.DialContext(ctx, "tcp", addr)
+	raw, err := dialer.DialContext(ctx, opts.dialNetwork(), addr)
 	if err != nil {
 		steps = append(steps, ProbeStep{Name: "connect", OK: false, Error: err.Error()})
 		return steps, nil, nil, caps, false

@@ -94,6 +94,51 @@ func TestDeliverMXDialFailTriesNext(t *testing.T) {
 	}
 }
 
+// smtp.outbound_ip_family "ipv4": an IPv6 MX is never dialed; it fails as transient and the next
+// MX is tried.
+func TestDeliverMXIPv4OnlySkipsIPv6(t *testing.T) {
+	t.Parallel()
+	v6, err := net.Listen("tcp6", "[::1]:0")
+	if err != nil {
+		t.Skip("no IPv6 loopback:", err)
+	}
+	dialed := make(chan struct{}, 1)
+	go func() { // close at once: a wrong dial must fail the test, not wait for the greeting timeout
+		for {
+			c, err := v6.Accept()
+			if err != nil {
+				return
+			}
+			_ = c.Close()
+			select {
+			case dialed <- struct{}{}:
+			default:
+			}
+		}
+	}()
+	t.Cleanup(func() { _ = v6.Close() })
+	v4 := startMockMX(t, mxScript{})
+	t.Cleanup(v4.close)
+	opts := ClientOptions{Network: "tcp4"}
+	msg := mail.OutboundBytes([]byte("hi\r\n"))
+
+	_, err = deliverMX(context.Background(), []string{v6.Addr().String()}, "a@b.c", "x@y.z", msg, opts)
+	if err == nil || deliveryPermanent(err) {
+		t.Fatalf("got %v; want a transient error for an IPv6-only MX", err)
+	}
+	if _, err := deliverMX(context.Background(), []string{v6.Addr().String(), v4.addr}, "a@b.c", "x@y.z", msg, opts); err != nil {
+		t.Fatal(err)
+	}
+	if !v4.accepted() {
+		t.Fatal("the IPv4 mx should deliver")
+	}
+	select {
+	case <-dialed:
+		t.Fatal("dialed the IPv6 mx with outbound_ip_family ipv4")
+	default:
+	}
+}
+
 func TestFilterMXForMTASTS(t *testing.T) {
 	t.Parallel()
 	policy := &mtasts.Policy{

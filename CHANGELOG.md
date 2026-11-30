@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- SMTP: `smtp.outbound_ip_family` (`"ipv4"` or `"ipv6"`, empty = both) keeps outbound delivery (MX,
+  relay and probe) on one IP family. With `"ipv4"`, a server whose IPv6 /64 is shared and
+  blocklisted as a whole (Spamhaus CSS/XBL) stops sending from it; IPv6-only MX hosts are skipped as
+  a temporary failure.
 - Fix (SMTP, RFC 5321 3.1): a plugin refusing a client at the `connect` phase now gets `554` in
   place of the `220` greeting, and the server answers `503` to every command until `QUIT` (at most
   20, then 421). Before, the greeting was `220` followed by the eom-phase reply (`550`, `451`, even

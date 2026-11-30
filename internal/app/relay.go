@@ -21,6 +21,7 @@ type remoteDeliverer struct {
 func remoteConfigFrom(c *config.Config) smtp.RemoteConfig {
 	tlsSkip := c.SMTPOutboundTLSInsecureSkip()
 	helo := c.SMTPHostname()
+	network := c.SMTPOutboundNetwork()
 	return smtp.RemoteConfig{
 		Relay: c.SMTPRelay(),
 		RelayOptions: smtp.ClientOptions{
@@ -30,8 +31,9 @@ func remoteConfigFrom(c *config.Config) smtp.RemoteConfig {
 			Password:              c.SMTPRelayPassword(),
 			HeloName:              helo,
 			AllowPlainAuth:        smtp.IsLoopbackAddr(c.SMTPRelay()),
+			Network:               network,
 		},
-		MXOptions: smtp.ClientOptions{HeloName: helo, RejectPrivate: !c.SMTPOutboundAllowPrivate()},
+		MXOptions: smtp.ClientOptions{HeloName: helo, RejectPrivate: !c.SMTPOutboundAllowPrivate(), Network: network},
 		MTASTS:    c.NewMTASTSResolver(),
 		TLSPolicy: c.SMTP.TLSPolicy,
 	}

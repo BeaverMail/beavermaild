@@ -373,6 +373,22 @@ func TestSMTPTLSPolicyConfig(t *testing.T) {
 	}
 }
 
+func TestSMTPOutboundIPFamily(t *testing.T) {
+	t.Parallel()
+	for family, want := range map[string]string{"": "tcp", "ipv4": "tcp4", "ipv6": "tcp6"} {
+		c := config.Default(t.TempDir())
+		c.SMTP.OutboundIPFamily = family
+		if err := c.Validate(); err != nil || c.SMTPOutboundNetwork() != want {
+			t.Errorf("%q: network %q err %v; want %q", family, c.SMTPOutboundNetwork(), err, want)
+		}
+	}
+	c := config.Default(t.TempDir())
+	c.SMTP.OutboundIPFamily = "IPv4"
+	if c.Validate() == nil {
+		t.Error("accepted outbound_ip_family IPv4")
+	}
+}
+
 // RFC 8314 4: cleartext IMAP login is off unless tls.required is explicitly false.
 func TestTLSRequiredDefault(t *testing.T) {
 	t.Parallel()

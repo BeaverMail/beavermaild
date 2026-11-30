@@ -141,6 +141,9 @@ type SMTPConfig struct {
 	// TLSPolicy requires TLS to the MX of a recipient domain: "encrypt" or "verify" (certificate valid
 	// for the MX name). RFC 3207 6: TLS MUST be requirable for selected hosts.
 	TLSPolicy map[string]string `json:"tls_policy,omitempty"`
+	// OutboundIPFamily limits outbound connections (MX and relay) to "ipv4" or "ipv6"; empty = both.
+	// "ipv4" keeps mail off an IPv6 address whose /64 is shared and blocklisted as a whole.
+	OutboundIPFamily string `json:"outbound_ip_family,omitempty"`
 	// RequireSTARTTLSFrom lists client IPs or CIDRs that must STARTTLS before mail on the inbound
 	// listener (RFC 3207 6). Never every client: a public MX MUST NOT require TLS (RFC 3207 4).
 	RequireSTARTTLSFrom []string                  `json:"require_starttls_from,omitempty"`
@@ -587,6 +590,11 @@ func (c *Config) validateSMTPTLS() error {
 		policy[d] = level
 	}
 	c.SMTP.TLSPolicy = policy
+	switch c.SMTP.OutboundIPFamily {
+	case "", "ipv4", "ipv6":
+	default:
+		return fmt.Errorf("config: smtp.outbound_ip_family must be ipv4, ipv6 or empty, not %q", c.SMTP.OutboundIPFamily)
+	}
 	_, err := c.SMTPRequireSTARTTLSFrom()
 	return err
 }
@@ -617,6 +625,17 @@ func (c *Config) SMTPOutboundTLSInsecureSkip() bool {
 // SMTPOutboundAllowPrivate reports whether direct MX delivery may connect to loopback or private addresses.
 func (c *Config) SMTPOutboundAllowPrivate() bool {
 	return c.SMTP.OutboundAllowPrivate
+}
+
+// SMTPOutboundNetwork returns the dial network for outbound SMTP: "tcp4", "tcp6" or "tcp" (both).
+func (c *Config) SMTPOutboundNetwork() string {
+	switch c.SMTP.OutboundIPFamily {
+	case "ipv4":
+		return "tcp4"
+	case "ipv6":
+		return "tcp6"
+	}
+	return "tcp"
 }
 
 // SMTPMaxMessageBytes returns the inbound DATA size cap (0 lets smtp use its default).

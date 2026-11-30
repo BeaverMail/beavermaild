@@ -227,6 +227,19 @@ really are private hosts, allow it:
 }
 ```
 
+To keep outbound SMTP (MX and relay) on one IP family, set `outbound_ip_family` to `"ipv4"` or
+`"ipv6"` (empty = both). Blocklists such as Spamhaus CSS/XBL list IPv6 by whole /64: on a server
+that shares its /64 with other customers, delisting is impossible, so send over IPv4 only:
+
+```json
+"smtp": {
+  "outbound_ip_family": "ipv4"
+}
+```
+
+An MX with only IPv6 addresses then cannot be reached: delivery to it is retried, then bounces when
+the queue lifetime ends. `POST /api/v1/delivery/test` (see api.md) checks a domain first.
+
 ### Relay
 
 ```json
