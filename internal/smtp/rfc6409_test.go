@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"net"
+	"strings"
 	"testing"
 	"time"
 
@@ -110,4 +111,75 @@ func TestRFC6409RejectsNonConformingMessage(t *testing.T) {
 	submit("Subject: no from", "554 5.6.0")
 	submit("From: <alice@localhost>\r\nTo: <bob@sales>", "554 5.6.0")
 	submit("From: <alice@localhost>\r\nTo: <bob@example.org>", "250")
+}
+
+// RFC 5322 3.6.3: the MSA removes Bcc, so no recipient learns the blind ones (CVE-2008-7281).
+// Before: queued as submitted, Bcc included.
+func TestRFC6409StripsBcc(t *testing.T) {
+	t.Parallel()
+	conn, read, queue := submissionSessionQueue(t)
+	send(t, conn, "MAIL FROM:<alice@localhost>")
+	expect(t, read, "250")
+	for _, r := range []string{"bob@example.org", "secret@example.org", "hidden@example.net"} {
+		send(t, conn, "RCPT TO:<"+r+">")
+		expect(t, read, "250")
+	}
+	send(t, conn, "DATA")
+	expect(t, read, "354")
+	send(t, conn, "From: <alice@localhost>\r\nTo: <bob@example.org>\r\nBCC: <secret@example.org>,\r\n <hidden@example.net>\r\nSubject: hi\r\n\r\nbody\r\n.")
+	expect(t, read, "250")
+	entries, err := queue.ListAll(context.Background())
+	if err != nil || len(entries) == 0 {
+		t.Fatalf("queue: %v, %d entries", err, len(entries))
+	}
+	for _, e := range entries {
+		raw, err := queue.LoadRaw(context.Background(), e.Msg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if s := strings.ToLower(string(raw)); strings.Contains(s, "bcc:") || strings.Contains(s, "hidden@") || !strings.Contains(s, "subject: hi") {
+			t.Fatalf("queued message keeps Bcc or lost fields:\n%s", raw)
+		}
+	}
+}
+
+// RFC 6409 6.3: originator fields that are not the authenticated account get 550 5.7.1, so an
+// account cannot send (and get signed) as another tenant or another domain. Before: all queued.
+func TestRFC6409AuthorMustBeAccount(t *testing.T) {
+	t.Parallel()
+	conn, read, queue := submissionSessionQueue(t)
+	for _, st := range []struct{ header, want string }{
+		{"From: <ALICE@localhost>", "250"},
+		{"From: Alice <alice@localhost>\r\nSender: <alice@localhost>", "250"},
+		{"From: <ceo@bank.example>", "550 5.7.1"},
+		{"From: <postmaster@localhost>", "550 5.7.1"}, // hosted domain, another address
+		{"From: <alice@localhost>, <ceo@bank.example>\r\nSender: <alice@localhost>", "550 5.7.1"},
+		{"From: <ceo@bank.example>\r\nSender: <alice@localhost>", "550 5.7.1"},
+		{"From: <alice@localhost>\r\nSender: <ceo@bank.example>", "550 5.7.1"},
+		{"From: <ceo@bank.example>\r\nResent-From: <alice@localhost>", "550 5.7.1"}, // redirect or spoof
+		{"Resent-From: <ceo@bank.example>\r\nFrom: <alice@localhost>", "550 5.7.1"},
+		{"Resent-From: <alice@localhost>\r\nResent-From: <bob@example.org>\r\nFrom: <alice@localhost>", "250"}, // only the topmost block
+	} {
+		send(t, conn, "MAIL FROM:<alice@localhost>")
+		expect(t, read, "250")
+		send(t, conn, "RCPT TO:<carol@example.org>")
+		expect(t, read, "250")
+		send(t, conn, "DATA")
+		expect(t, read, "354")
+		send(t, conn, st.header+"\r\nTo: <carol@example.org>\r\nSubject: hi\r\n\r\nbody\r\n.")
+		expect(t, read, st.want)
+	}
+	// MAIL FROM:<> (a notification) does not lift the check.
+	send(t, conn, "MAIL FROM:<>")
+	expect(t, read, "250")
+	send(t, conn, "RCPT TO:<carol@example.org>")
+	expect(t, read, "250")
+	send(t, conn, "DATA")
+	expect(t, read, "354")
+	send(t, conn, "From: <ceo@bank.example>\r\nSubject: hi\r\n\r\nbody\r\n.")
+	expect(t, read, "550 5.7.1")
+	entries, err := queue.ListAll(context.Background())
+	if err != nil || len(entries) != 3 {
+		t.Fatalf("queue: %v, %d entries, want 3", err, len(entries))
+	}
 }

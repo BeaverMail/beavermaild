@@ -22,8 +22,11 @@ var msgIDRe = regexp.MustCompile(`^<[^<>@\s]+@[^<>@\s]+>$`)
 
 // completeSubmission adds or replaces Message-ID (RFC 6409 §8.3, SHOULD) and Date (§8.2, MAY)
 // when missing or malformed, so authenticated submissions leave the MSA as valid RFC 5322 mail.
-// A header block that cannot be parsed is left untouched.
+// Bcc fields are removed (RFC 5322 3.6.3, first method): every recipient gets the same copy, and a
+// Bcc left in it names the blind recipients to all the others (CVE-2008-7281). A header block that
+// cannot be parsed keeps its other fields untouched.
 func completeSubmission(raw []byte, hostname string, now time.Time) []byte {
+	raw = stripHeaderFields(raw, "Bcc", nil)
 	msg, err := rfc5322.ReadMessage(bytes.NewReader(raw))
 	if err != nil {
 		return raw
@@ -121,6 +124,34 @@ func checkSubmissionHeaders(raw []byte, hosted func(domain string) bool) string 
 			return "From with several mailboxes needs a Sender field" // RFC 5322 3.6.2
 		case name == "Sender" && len(list) != 1:
 			return "Sender must hold one mailbox"
+		}
+	}
+	return ""
+}
+
+// checkSubmissionAuthor returns the field naming someone the account may not send as, or "" when
+// every originator is the account. RFC 6409 6.3: data inconsistent with the user's permissions gets
+// 550 5.7.1. The MSA signs with its own key, so without this an account could sign a From of another
+// tenant or any other domain. Every From mailbox, Sender and the topmost Resent-From (the newest
+// block, RFC 5322 3.6.6) are checked; a MUA "Redirect" (Resent-From over a foreign From) is refused
+// too, since it cannot be told apart from a spoof. raw already passed checkSubmissionHeaders.
+func checkSubmissionAuthor(raw []byte, allowed func(addr string) bool) string {
+	msg, err := rfc5322.ReadMessage(bytes.NewReader(raw))
+	if err != nil {
+		return "header section cannot be parsed"
+	}
+	for _, name := range []string{"From", "Sender", "Resent-From"} {
+		if len(msg.Header[name]) == 0 {
+			continue
+		}
+		list, err := msg.Header.AddressList(name) // the topmost field of that name
+		if err != nil {
+			return name
+		}
+		for _, a := range list {
+			if !allowed(a.Address) {
+				return name
+			}
 		}
 	}
 	return ""

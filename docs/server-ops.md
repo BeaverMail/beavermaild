@@ -105,7 +105,8 @@ The antispam plugin reads the same structure.
 On authenticated submission (`:587`/`:465`) a missing or malformed `Message-ID` is added or
 replaced (`<random@smtp.hostname>`, §8.3) and a missing or unparsable `Date` is set to the
 current time (§8.2). This runs before the antispam filter, so scripts and minimal clients that
-omit these fields are not scored for it. Other header fields are left as sent.
+omit these fields are not scored for it. `Bcc` fields are removed, so no recipient sees the blind
+ones (RFC 5322 3.6.3). Other header fields are left as sent.
 
 A submission that is not valid RFC 5322 mail is refused after the data with `554 5.6.0 Message
 rejected: <reason>` (§8, §4.2): no `From` or more than one, a field that may appear once repeated
@@ -113,6 +114,13 @@ rejected: <reason>` (§8, §4.2): no `From` or more than one, a field that may a
 or an address whose domain is not fully qualified (hosted domains excepted). Recipients get the same
 check in the envelope: a malformed domain gets `501 5.1.3`, a single-label domain `554 5.1.2`. A
 `MAIL FROM` the account may not use gets `550 5.7.1` (§6.1).
+
+The header must name the account too: every `From` mailbox, `Sender` and the topmost `Resent-From`
+must be the authenticated address, otherwise `550 5.7.1 Message rejected: <field> is not an address
+of the authenticated account` (§6.3). Beaver signs submissions with the domain's DKIM key, so without
+this check an account could send signed mail as another tenant or any other domain. A mail client's
+"Redirect" (a `Resent-From` over the original `From`) is refused too, as it looks the same as a
+spoof: forward the message inline or as an attachment instead.
 
 ## Queue history
 

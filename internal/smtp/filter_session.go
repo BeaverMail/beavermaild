@@ -266,6 +266,13 @@ func (s *session) deliverAfterFilter(ctx context.Context) error {
 			s.reset()
 			return nil
 		}
+		if field := checkSubmissionAuthor(header, func(addr string) bool { return senderAllowed(s.principal, addr) }); field != "" {
+			if err := s.writef("550 5.7.1 Message rejected: %s is not an address of the authenticated account", field); err != nil { // RFC 6409 6.3
+				return err
+			}
+			s.reset()
+			return nil
+		}
 		header = completeSubmission(header, s.hostname, time.Now())
 	}
 	if !s.submission {

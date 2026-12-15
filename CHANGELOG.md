@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Security (SMTP submission, RFC 6409 6.3): the header `From` (every mailbox), `Sender` and the
+  topmost `Resent-From` must be the authenticated account, otherwise `550 5.7.1` after the data.
+  Before, an account could send mail signed with its domain's key as another tenant's address or any
+  other domain. **Breaking**: clients or scripts that submit on behalf of other addresses, and the
+  "Redirect" of mail clients, are refused.
+- Security (SMTP submission, RFC 5322 3.6.3): `Bcc` fields are removed from submitted messages; before,
+  a client that left them in exposed the blind recipients to everyone (CVE-2008-7281 class).
 - Security (SMTP relay, RFC 4954 14): relay credentials are no longer sent to a relay whose
   certificate was not verified. With `smtp.outbound_tls_insecure_skip_verify`, `relay_user` and
   `relay_password` (global, and every per-domain relay, which inherited the setting) went to whatever
