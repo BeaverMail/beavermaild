@@ -206,8 +206,21 @@ The policy is for direct MX delivery; a relay has its own settings.
 
 ### Relay
 
-The relay (`smtp.relay`) certificate is verified (PKIX, TLS 1.2+). Disable verify only for a
-lab/self-signed relay:
+The relay certificate (global `smtp.relay` and per-domain relays) is verified (PKIX, TLS 1.2+) against
+the system trust store. A relay with a certificate from a public CA (a provider, or ACME/Let's Encrypt)
+needs nothing more, and its renewals need nothing either. For a relay with a certificate from a
+private CA, add that **CA** (not the relay certificate, so renewals under it stay transparent) to the
+system trust store, where the deployment already manages CAs: for example `update-ca-certificates` in
+the image. Do not point `SSL_CERT_FILE` at the CA alone: Go then trusts that file *instead of* the
+system roots, and relays with public certificates stop verifying.
+
+Relay credentials (`relay_user`/`relay_password`, global or per domain) are sent only to a verified
+certificate (RFC 4954 14), except to a relay on the loopback interface. This is stricter than Postfix
+and Exim, which by default authenticate over TLS without verifying. A global relay with credentials
+and `outbound_tls_insecure_skip_verify` stops the server at startup; a per-domain relay in that state
+fails delivery (the message stays queued) with an error saying why.
+
+Verification can be turned off for a lab relay without credentials:
 
 ```json
 "smtp": {

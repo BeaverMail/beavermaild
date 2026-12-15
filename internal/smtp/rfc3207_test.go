@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"crypto/tls"
+	"encoding/base64"
 	"net"
 	"net/netip"
 	"testing"
@@ -76,6 +77,20 @@ func TestRFC3207SubmissionBeforeTLS(t *testing.T) {
 		send(t, conn, st.send)
 		expect(t, read, st.want)
 	}
+	// RFC 3207 4.2: inside TLS the old EHLO is forgotten, so AUTH is not offered until a new one
+	// (RFC 4954, RFC 5321 2.2.1). Before: 235.
+	tc := tls.Client(conn, &tls.Config{InsecureSkipVerify: true})
+	if err := tc.Handshake(); err != nil {
+		t.Fatal(err)
+	}
+	tread := bufio.NewReader(tc)
+	good := base64.StdEncoding.EncodeToString([]byte("\x00alice@localhost\x00" + directory.SeedPassword()))
+	send(t, tc, "AUTH PLAIN "+good)
+	expect(t, tread, "503 5.5.1")
+	send(t, tc, "EHLO test")
+	readEHLO(t, tread, "AUTH PLAIN")
+	send(t, tc, "AUTH PLAIN "+good)
+	expect(t, tread, "235 ")
 }
 
 // RFC 3207 6: a server MUST be configurable to require TLS from selected clients. Clients in

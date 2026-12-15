@@ -595,8 +595,19 @@ func (c *Config) validateSMTPTLS() error {
 	default:
 		return fmt.Errorf("config: smtp.outbound_ip_family must be ipv4, ipv6 or empty, not %q", c.SMTP.OutboundIPFamily)
 	}
-	_, err := c.SMTPRequireSTARTTLSFrom()
-	return err
+	if _, err := c.SMTPRequireSTARTTLSFrom(); err != nil {
+		return err
+	}
+	// RFC 4954 14: relay credentials never go to an unverified certificate, so this relay could
+	// deliver nothing: fail at startup rather than leave every message queued until it expires.
+	// The accessors, as the relay settings at runtime: the same trimmed values.
+	if c.SMTPRelay() != "" && c.SMTPRelayUser() != "" && c.SMTPRelayPassword() != "" &&
+		c.SMTPOutboundTLSInsecureSkip() && !security.IsLoopbackAddr(c.SMTPRelay()) {
+		return fmt.Errorf("config: smtp.relay has credentials but smtp.outbound_tls_insecure_skip_verify is set: " +
+			"credentials are never sent to an unverified certificate (RFC 4954 14); turn the option off and give the relay " +
+			"a certificate the system roots verify (a public CA, or a private CA added to the system trust store)")
+	}
+	return nil
 }
 
 // SMTPRequireSTARTTLSFrom parses smtp.require_starttls_from (a bare IP is a single-address prefix).

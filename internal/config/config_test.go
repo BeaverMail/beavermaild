@@ -373,6 +373,34 @@ func TestSMTPTLSPolicyConfig(t *testing.T) {
 	}
 }
 
+// RFC 4954 14: a global relay with credentials and verification off could deliver nothing (credentials
+// never go to an unverified certificate), so the load fails instead of leaving the queue to expire.
+func TestSMTPRelayCredentialsNeedVerifiedTLS(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		relay, user string
+		skip, ok    bool
+	}{
+		{"smtp.example.com:587", "user", true, false},
+		{"smtp.example.com:587", "user", false, true}, // verified: fine
+		{"smtp.example.com:587", "", true, true},      // no credentials to protect
+		{"127.0.0.1:2525", "user", true, true},        // loopback: nothing on the path
+		{"localhost:2525", "user", true, true},
+		{"[::1]:2525", "user", true, true},
+		{" 127.0.0.1:2525", "user", true, true},     // trimmed, as the relay uses it
+		{"smtp.example.com:587", "   ", true, true}, // a blank user sends no AUTH at runtime
+	} {
+		c := config.Default(t.TempDir())
+		c.SMTP.Relay, c.SMTP.RelayUser, c.SMTP.OutboundTLSInsecureSkip = tc.relay, tc.user, tc.skip
+		if tc.user != "" {
+			c.SMTP.RelayPassword = "secret"
+		}
+		if err := c.Validate(); (err == nil) != tc.ok {
+			t.Errorf("%+v: %v", tc, err)
+		}
+	}
+}
+
 func TestSMTPOutboundIPFamily(t *testing.T) {
 	t.Parallel()
 	for family, want := range map[string]string{"": "tcp", "ipv4": "tcp4", "ipv6": "tcp6"} {

@@ -564,7 +564,7 @@ func TestDeliverMXRevokedCertificate(t *testing.T) {
 		Certificates: []tls.Certificate{{Certificate: [][]byte{leafDER}, PrivateKey: leafKey}}}})
 	t.Cleanup(mx.close)
 	opts := mxOptionsForPolicy(ClientOptions{}, nil, TLSSecure, "example.com")
-	opts.rootCAs = roots
+	opts.RootCAs = roots
 	_, err = deliverMX(context.Background(), []string{mx.addr}, "a@b.c", "x@example.com", mail.OutboundBytes([]byte("hi\r\n")), opts)
 	if !errors.Is(err, revocation.ErrRevoked) || deliveryPermanent(err) {
 		t.Fatalf("got %v; want a transient revoked-certificate failure", err)

@@ -11,6 +11,7 @@ import (
 	"github.com/BeaverMail/beavermaild/internal/dnsname"
 	"github.com/BeaverMail/beavermaild/internal/mail"
 	"github.com/BeaverMail/beavermaild/internal/mtasts"
+	"github.com/BeaverMail/beavermaild/internal/security"
 )
 
 // RemoteConfig holds relay address and optional TLS/AUTH for outbound submission.
@@ -84,7 +85,7 @@ func relayOptionsForPolicy(ctx context.Context, cfg RemoteConfig) (ClientOptions
 	if err != nil {
 		host = cfg.Relay
 	}
-	if cfg.MTASTS == nil || net.ParseIP(host) != nil || IsLoopbackAddr(cfg.Relay) {
+	if cfg.MTASTS == nil || net.ParseIP(host) != nil || security.IsLoopbackAddr(cfg.Relay) {
 		return opts, nil
 	}
 	policy, err := cfg.MTASTS.Policy(ctx, host)

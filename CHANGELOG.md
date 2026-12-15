@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- Security (SMTP relay, RFC 4954 14): relay credentials are no longer sent to a relay whose
+  certificate was not verified. With `smtp.outbound_tls_insecure_skip_verify`, `relay_user` and
+  `relay_password` (global, and every per-domain relay, which inherited the setting) went to whatever
+  answered the TLS handshake, so to anyone on the path. **Breaking**: a global relay with credentials
+  and that option now stops the server at startup, and a per-domain one fails delivery (the message
+  stays queued). Give the relay a certificate the system trust store verifies: a public CA, or a
+  private CA added to the system store (see `docs/tls-ops.md`). A relay on loopback is unchanged.
+- Fix (SMTP submission, RFC 5321 2.2.1): AUTH before EHLO, after HELO, or after STARTTLS without a
+  new EHLO gets `503 5.5.1`: AUTH exists only once an EHLO reply has listed it. `AUTH` with no
+  mechanism gets `501 5.5.4` instead of `504`.
 - SMTP: `smtp.outbound_ip_family` (`"ipv4"` or `"ipv6"`, empty = both) keeps outbound delivery (MX,
   relay and probe) on one IP family. With `"ipv4"`, a server whose IPv6 /64 is shared and
   blocklisted as a whole (Spamhaus CSS/XBL) stops sending from it; IPv6-only MX hosts are skipped as

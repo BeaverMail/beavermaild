@@ -7,6 +7,7 @@ import (
 	"github.com/BeaverMail/beavermaild/internal/config"
 	"github.com/BeaverMail/beavermaild/internal/directory"
 	"github.com/BeaverMail/beavermaild/internal/mail"
+	"github.com/BeaverMail/beavermaild/internal/security"
 	"github.com/BeaverMail/beavermaild/internal/smtp"
 )
 
@@ -30,7 +31,7 @@ func remoteConfigFrom(c *config.Config) smtp.RemoteConfig {
 			User:                  c.SMTPRelayUser(),
 			Password:              c.SMTPRelayPassword(),
 			HeloName:              helo,
-			AllowPlainAuth:        smtp.IsLoopbackAddr(c.SMTPRelay()),
+			AllowPlainAuth:        security.IsLoopbackAddr(c.SMTPRelay()),
 			Network:               network,
 		},
 		MXOptions: smtp.ClientOptions{HeloName: helo, RejectPrivate: !c.SMTPOutboundAllowPrivate(), Network: network},
@@ -49,7 +50,7 @@ func (d remoteDeliverer) DeliverRemote(ctx context.Context, mailFrom, rcptTo str
 				cfg.RelayOptions.User = dom.RelayUser
 				cfg.RelayOptions.Password = dom.RelayPassword
 				cfg.RelayOptions.STARTTLS = dom.RelayStartTLS
-				cfg.RelayOptions.AllowPlainAuth = smtp.IsLoopbackAddr(cfg.Relay)
+				cfg.RelayOptions.AllowPlainAuth = security.IsLoopbackAddr(cfg.Relay)
 			}
 		}
 	}

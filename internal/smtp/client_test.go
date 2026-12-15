@@ -3,10 +3,12 @@ package smtp_test
 import (
 	"bufio"
 	"context"
+	"crypto/x509"
 	"encoding/base64"
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -290,11 +292,13 @@ func TestClientRelaySTARTTLSAuth(t *testing.T) {
 	}()
 
 	ctx := context.Background()
+	// RFC 4954 14: credentials only to a verified certificate; the self-signed relay is trusted through
+	// RootCAs (in production: the system trust store), not by skipping verification.
 	err = smtp.Send(ctx, ln.Addr().String(), "sender@example.com", "rcpt@example.com", []byte("relay\r\n"), smtp.ClientOptions{
-		STARTTLS:              true,
-		TLSInsecureSkipVerify: true,
-		User:                  "relayuser",
-		Password:              "relaypass",
+		STARTTLS: true,
+		RootCAs:  certPool(t, certFile),
+		User:     "relayuser",
+		Password: "relaypass",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -602,5 +606,93 @@ func runSimpleMail(r *bufio.Reader, conn net.Conn) {
 				continue
 			}
 		}
+	}
+}
+
+// certPool trusts the PEM certificates of file, as a CA added to the system trust store would be.
+func certPool(t *testing.T, file string) *x509.CertPool {
+	t.Helper()
+	pemData, err := os.ReadFile(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM(pemData) {
+		t.Fatal("no certificate in " + file)
+	}
+	return pool
+}
+
+// RFC 4954 14: a client MUST NOT send PLAIN to a server whose certificate it did not verify. Before:
+// with outbound_tls_insecure_skip_verify the relay credentials went to whatever answered the TLS
+// handshake, global and per-domain relays alike. A relay on loopback (AllowPlainAuth) is exempt:
+// nothing sits on that path.
+func TestClientRelayNoAuthToUnverifiedServer(t *testing.T) {
+	t.Parallel()
+	certFile, keyFile := tlstest.WritePEM(t, t.TempDir(), []string{"127.0.0.1"})
+	certs, err := tlsload.Load(certFile, keyFile, "1.2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// send runs one relay session; it reports whether an AUTH line reached the relay.
+	send := func(t *testing.T, allowPlain bool) (bool, error) {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ln.Close()
+		gotAuth := make(chan bool, 1)
+		go func() {
+			conn, err := ln.Accept()
+			if err != nil {
+				gotAuth <- false
+				return
+			}
+			defer conn.Close()
+			_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+			r := bufio.NewReader(conn)
+			reply(conn, "220 relay.test ESMTP\r\n")
+			if readLine(r, "EHLO") != nil {
+				gotAuth <- false
+				return
+			}
+			reply(conn, "250-relay.test\r\n250-STARTTLS\r\n250 AUTH PLAIN\r\n")
+			if readLine(r, "STARTTLS") != nil {
+				gotAuth <- false
+				return
+			}
+			reply(conn, "220 ready\r\n")
+			tlsConn := certs.WrapServer(conn)
+			if tlsConn.Handshake() != nil {
+				gotAuth <- false
+				return
+			}
+			tr := bufio.NewReader(tlsConn)
+			if readLine(tr, "EHLO") != nil {
+				gotAuth <- false
+				return
+			}
+			reply(tlsConn, "250-relay.test\r\n250 AUTH PLAIN\r\n")
+			line, _ := tr.ReadString('\n')
+			gotAuth <- strings.HasPrefix(line, "AUTH")
+		}()
+		err = smtp.Send(context.Background(), ln.Addr().String(), "sender@example.com", "rcpt@example.com", []byte("relay\r\n"), smtp.ClientOptions{
+			STARTTLS:              true,
+			TLSInsecureSkipVerify: true,
+			AllowPlainAuth:        allowPlain,
+			User:                  "relayuser",
+			Password:              "relaypass",
+		})
+		return <-gotAuth, err
+	}
+	authed, err := send(t, false)
+	if err == nil || !strings.Contains(err.Error(), "not verified") {
+		t.Fatalf("send: %v, want a refusal to authenticate to an unverified relay", err)
+	}
+	if authed {
+		t.Fatal("credentials sent to an unverified relay")
+	}
+	if authed, _ := send(t, true); !authed {
+		t.Fatal("loopback relay: AUTH not sent")
 	}
 }

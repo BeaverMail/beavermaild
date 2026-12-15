@@ -19,3 +19,14 @@ func TestRejectInternalDial(t *testing.T) {
 		}
 	}
 }
+
+// A relay on the loopback interface may get credentials without verified TLS: nothing sits on that path.
+func TestIsLoopbackAddr(t *testing.T) {
+	t.Parallel()
+	for addr, want := range map[string]bool{"127.0.0.1:25": true, "[::1]:587": true, "localhost:25": true, "LOCALHOST": true,
+		"192.0.2.10:587": false, "relay.example.net:587": false, "10.0.0.5:25": false} {
+		if IsLoopbackAddr(addr) != want {
+			t.Errorf("IsLoopbackAddr(%q) = %v", addr, !want)
+		}
+	}
+}

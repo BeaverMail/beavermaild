@@ -40,6 +40,7 @@ type session struct {
 	submission  bool
 	requireTLS  bool // inbound client in smtp.require_starttls_from: no mail before STARTTLS
 	pipelining  bool
+	ehlo        bool // an EHLO reply listed the extensions in this phase (cleared by HELO and STARTTLS)
 	dataLimits  DataLimits
 
 	filter          MessageFilter
@@ -348,6 +349,7 @@ func (s *session) dispatch(ctx context.Context, cmd, arg string, mailBlocked boo
 		s.reset()
 		s.heloDomain = domain
 		s.pipelining = cmd == "EHLO"
+		s.ehlo = cmd == "EHLO"
 		s.checkSPFEhlo(ctx)
 		if err := s.filterHelo(ctx); err != nil {
 			return false, false, err
@@ -819,12 +821,19 @@ func (s *session) cmdAuth(ctx context.Context, arg string) error {
 	if !s.secure {
 		return s.writef(replyTLSRequiredAuth)
 	}
+	// AUTH is an extension: it exists once an EHLO reply has listed it (RFC 5321 2.2.1), so not
+	// before EHLO, after HELO, or after STARTTLS until EHLO again (RFC 3207 4.2).
+	if !s.ehlo {
+		return s.writef(replyAuthNoEHLO)
+	}
 	// One successful AUTH per session, and none inside a mail transaction (both MUST, 503).
 	if s.principal.AccountID != 0 || s.inTxn {
 		return s.writef(replyBadSequence)
 	}
 	mech, rest := splitAuthArg(arg)
 	switch {
+	case mech == "":
+		return s.writef(replyAuthSyntax)
 	case strings.EqualFold(mech, "PLAIN"):
 		return s.authPlain(ctx, rest)
 	case strings.EqualFold(mech, "LOGIN"):
@@ -840,6 +849,8 @@ const (
 	replyAuthBase64    = "501 5.5.2 Cannot decode response"
 	replyAuthLineLong  = "500 5.5.6 Authentication exchange line is too long"
 	replyAuthBadCreds  = "535 5.7.8 Authentication credentials invalid"
+	replyAuthNoEHLO    = "503 5.5.1 Send EHLO first: AUTH was not advertised"
+	replyAuthSyntax    = "501 5.5.4 Syntax: AUTH mechanism [initial-response]"
 )
 
 // authResponse sends challenge and reads the client's answer. It returns the decoded bytes, or
@@ -993,6 +1004,7 @@ func (s *session) cmdStartTLS() error {
 	s.reset()
 	s.heloDomain = ""
 	s.pipelining = false
+	s.ehlo = false
 	s.authState = mailauth.SessionState{}
 	return nil
 }

@@ -22,6 +22,15 @@ import (
 // submissionTLS starts a submission server on implicit TLS and returns a client after EHLO.
 func submissionTLS(t *testing.T) (net.Conn, *bufio.Reader) {
 	t.Helper()
+	conn, read := submissionTLSGreeted(t)
+	send(t, conn, "EHLO test")
+	readEHLO(t, read, "AUTH PLAIN")
+	return conn, read
+}
+
+// submissionTLSGreeted is submissionTLS stopped after the greeting, before any EHLO.
+func submissionTLSGreeted(t *testing.T) (net.Conn, *bufio.Reader) {
+	t.Helper()
 	ctx := context.Background()
 	store, err := sqlite.Open(ctx, "file:"+t.TempDir()+"/store.sqlite")
 	if err != nil {
@@ -55,8 +64,6 @@ func submissionTLS(t *testing.T) (net.Conn, *bufio.Reader) {
 	_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
 	read := bufio.NewReader(conn)
 	expect(t, read, "220")
-	send(t, conn, "EHLO test")
-	readEHLO(t, read, "AUTH PLAIN")
 	return conn, read
 }
 
@@ -71,6 +78,7 @@ func TestRFC4954AuthExchange(t *testing.T) {
 	good := b64("\x00alice@localhost\x00" + directory.SeedPassword())
 	steps := []struct{ send, want string }{
 		{"AUTH CRAM-MD5", "504 5.5.4"},
+		{"AUTH", "501 5.5.4"}, // no mechanism is a syntax error, not an unknown one (504)
 		{"AUTH PLAIN !!!notbase64", "501 5.5.2"},
 		{"AUTH PLAIN AAA=BBB", "501 5.5.2"},
 		{"AUTH PLAIN =", "535"},
@@ -109,4 +117,22 @@ func TestRFC4954NoAuthInTransaction(t *testing.T) {
 	expect(t, read, "503")
 	send(t, conn, "RCPT TO:<bob@example.com>")
 	expect(t, read, "250")
+}
+
+// RFC 5321 2.2.1: AUTH exists once an EHLO reply has listed it, so not after HELO, before EHLO, or
+// after STARTTLS until EHLO again (RFC 3207 4.2): 503. Before: 235 in every case.
+func TestRFC4954AuthNeedsEHLO(t *testing.T) {
+	t.Parallel()
+	conn, read := submissionTLSGreeted(t)
+	good := base64.StdEncoding.EncodeToString([]byte("\x00alice@localhost\x00" + directory.SeedPassword()))
+	send(t, conn, "AUTH PLAIN "+good) // no EHLO yet
+	expect(t, read, "503 5.5.1")
+	send(t, conn, "HELO test") // a HELO reply lists no extension
+	expect(t, read, "250 ")
+	send(t, conn, "AUTH PLAIN "+good)
+	expect(t, read, "503 5.5.1")
+	send(t, conn, "EHLO test")
+	readEHLO(t, read, "AUTH PLAIN")
+	send(t, conn, "AUTH PLAIN "+good)
+	expect(t, read, "235 ")
 }

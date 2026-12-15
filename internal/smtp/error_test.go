@@ -57,3 +57,11 @@ func TestResponseErrorDeliveryPermanent(t *testing.T) {
 		t.Fatal("451 transient")
 	}
 }
+
+// RFC 4954 14: refusing AUTH to an unverified relay is a configuration problem the operator fixes;
+// the message stays queued meanwhile, it does not bounce.
+func TestAuthUnverifiedIsTransient(t *testing.T) {
+	if deliveryPermanent(errAuthUnverified) || deliveryPermanent(errPlainAuth) {
+		t.Fatal("credential refusals must leave the message queued")
+	}
+}

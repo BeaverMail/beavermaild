@@ -3,9 +3,11 @@ package mail_test
 import (
 	"bufio"
 	"context"
+	"crypto/x509"
 	"encoding/base64"
 	"fmt"
 	"net"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -128,13 +130,23 @@ func TestWorkerDeliversRemoteRelaySTARTTLS(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	pemData, err := os.ReadFile(certFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	roots := x509.NewCertPool()
+	if !roots.AppendCertsFromPEM(pemData) {
+		t.Fatal("no certificate in " + certFile)
+	}
 	remote := relayRemote{cfg: smtp.RemoteConfig{
 		Relay: ln.Addr().String(),
+		// The self-signed relay is trusted, not unverified: credentials never go to an unverified
+		// certificate (RFC 4954 14).
 		RelayOptions: smtp.ClientOptions{
-			STARTTLS:              true,
-			TLSInsecureSkipVerify: true,
-			User:                  "relayuser",
-			Password:              "relaypass",
+			STARTTLS: true,
+			RootCAs:  roots,
+			User:     "relayuser",
+			Password: "relaypass",
 		},
 	}}
 	w := mail.NewWorker(log.New("error"), queue, mail.NewInbox(store, blobs), dir, remote, nil, mail.TestQueuePolicy())

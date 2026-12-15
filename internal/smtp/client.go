@@ -52,12 +52,14 @@ type ClientOptions struct {
 	// VerifyDomain (smtp.tls_policy "secure") requires a certificate chaining to a trusted root and
 	// valid for this domain or a subdomain of it, whatever TLSInsecureSkipVerify says.
 	VerifyDomain string
-	rootCAs      *x509.CertPool // tests: roots for VerifyDomain (nil = system)
-	User         string
-	Password     string
-	HeloName     string // EHLO name; should match the sending IP's PTR (default "localhost")
+	// RootCAs are the roots a verified server certificate chains to (nil = the system roots, as in
+	// production; tests set the mock server's certificate).
+	RootCAs  *x509.CertPool
+	User     string
+	Password string
+	HeloName string // EHLO name; should match the sending IP's PTR (default "localhost")
 	// AllowPlainAuth lets User/Password go out without TLS; only for a relay on the loopback interface
-	// (see IsLoopbackAddr), where nothing can sniff or strip STARTTLS.
+	// (see security.IsLoopbackAddr), where nothing can sniff or strip STARTTLS.
 	AllowPlainAuth bool
 	// RejectPrivate refuses to connect to loopback, private, link-local or unspecified addresses (MX
 	// delivery: a remote domain must not make us talk to our own network).
@@ -75,6 +77,9 @@ var (
 	errStartTLSMissing = errors.New("smtp client: STARTTLS is required for this relay but the server does not offer it")
 	// errPlainAuth: credentials would travel in clear (RFC 4954 4 / 14).
 	errPlainAuth = errors.New("smtp client: refusing to send AUTH credentials without TLS")
+	// errAuthUnverified: credentials would go to a server whose certificate was not verified, so to
+	// whoever sits on the path (RFC 4954 14 MUST NOT).
+	errAuthUnverified = errors.New("smtp client: refusing to send AUTH credentials to a relay whose certificate is not verified (outbound_tls_insecure_skip_verify): give the relay a certificate the system roots verify (a public CA, or a private CA in the system trust store)")
 )
 
 // relaySecurity checks, before AUTH, what the relay policy needs from the session so far: offered
@@ -89,6 +94,10 @@ func relaySecurity(opts ClientOptions, preTLSCaps clientCaps, conn net.Conn) err
 	if _, ok := conn.(*tls.Conn); !ok {
 		return errPlainAuth
 	}
+	// RFC 4954 14: PLAIN only to a server whose certificate verified for the host dialed.
+	if opts.TLSInsecureSkipVerify && opts.VerifyDomain == "" {
+		return errAuthUnverified
+	}
 	return nil
 }
 
@@ -101,19 +110,6 @@ func (o ClientOptions) dialNetwork() string {
 
 // errPrivateAddr: the target resolved to an address of our own network (see ClientOptions.RejectPrivate).
 var errPrivateAddr = security.ErrPrivateAddr
-
-// IsLoopbackAddr reports whether host:port (or host) names the loopback interface.
-func IsLoopbackAddr(addr string) bool {
-	host, _, err := net.SplitHostPort(addr)
-	if err != nil {
-		host = addr
-	}
-	if strings.EqualFold(host, "localhost") {
-		return true
-	}
-	ip := net.ParseIP(host)
-	return ip != nil && ip.IsLoopback()
-}
 
 // Send submits one message to addr (relay or MX host:port).
 func Send(ctx context.Context, addr, mailFrom, rcptTo string, data []byte, opts ClientOptions) error {
@@ -407,6 +403,7 @@ func startTLS(conn net.Conn, r *bufio.Reader, host string, opts ClientOptions) (
 		ServerName:         host,
 		MinVersion:         tls.VersionTLS12,
 		InsecureSkipVerify: opts.TLSInsecureSkipVerify,
+		RootCAs:            opts.RootCAs,
 	}
 	// RFC 9325 4.2: AEAD suites only, except opportunistic TLS to an MX, where a CBC suite still beats
 	// no delivery (RFC 9325 5.2).
@@ -418,7 +415,7 @@ func startTLS(conn net.Conn, r *bufio.Reader, host string, opts ClientOptions) (
 			chains := cs.VerifiedChains
 			if opts.VerifyDomain != "" {
 				var err error
-				if chains, err = verifyForDomain(cs, opts.VerifyDomain, opts.rootCAs); err != nil {
+				if chains, err = verifyForDomain(cs, opts.VerifyDomain, opts.RootCAs); err != nil {
 					return err
 				}
 			}

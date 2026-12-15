@@ -204,12 +204,6 @@ func TestRelayCredentialsNeverInClear(t *testing.T) {
 			}
 		})
 	}
-	for addr, want := range map[string]bool{"127.0.0.1:25": true, "[::1]:587": true, "localhost:25": true, "LOCALHOST": true,
-		"192.0.2.10:587": false, "relay.example.net:587": false, "10.0.0.5:25": false} {
-		if IsLoopbackAddr(addr) != want {
-			t.Errorf("IsLoopbackAddr(%q) = %v", addr, !want)
-		}
-	}
 }
 
 // SSRF through DNS: a remote domain whose MX (or implicit MX) points at loopback or a private network
