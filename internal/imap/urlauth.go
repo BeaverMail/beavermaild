@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/BeaverMail/beavermaild/internal/directory"
 	"github.com/BeaverMail/beavermaild/mimetree"
 
 	"github.com/BeaverMail/beavermaild/internal/storage"
@@ -114,7 +115,7 @@ func (s *session) cmdGenURLAuth(ctx context.Context, tag, arg string) error {
 		if !strings.EqualFold(mech, "INTERNAL") {
 			return s.tagged(tag, "BAD unsupported URLAUTH mechanism")
 		}
-		if !strings.EqualFold(u.owner(), s.principal.Email()) {
+		if !directory.SameAddress(u.owner(), s.principal.Email()) {
 			return s.tagged(tag, "BAD URL names another user")
 		}
 		if u.expire != "" {
@@ -243,7 +244,7 @@ func (s *session) urlauthMessage(ctx context.Context, raw string) (imapURL, []by
 	case access == "authuser" || access == "anonymous":
 	case strings.HasPrefix(access, "user+"):
 		name, err := url.PathUnescape(u.access[len("user+"):])
-		if err != nil || !strings.EqualFold(name, s.principal.Email()) {
+		if err != nil || !directory.SameAddress(name, s.principal.Email()) {
 			return u, nil, errBadURL
 		}
 	default:

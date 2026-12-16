@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/BeaverMail/beavermaild/internal/directory"
 	"github.com/BeaverMail/beavermaild/internal/mail"
 	"github.com/BeaverMail/beavermaild/internal/storage"
 )
@@ -265,7 +266,7 @@ func (s *session) readCatenate(ctx context.Context, tag, rest string, total *int
 // mailboxes, loaded within a rawLoads slot. rest is the line after the URL, for a refusal.
 func (s *session) catenateURL(ctx context.Context, tag, raw, rest string, total *int, w io.Writer) (ok bool, err error) {
 	u, valid := parseIMAPURL(raw)
-	if !valid || u.access != "" || u.absolute && !strings.EqualFold(u.owner(), s.principal.Email()) {
+	if !valid || u.access != "" || u.absolute && !directory.SameAddress(u.owner(), s.principal.Email()) {
 		return false, s.rejectBadURL(tag, raw, rest)
 	}
 	release, err := acquireRawLoad(ctx)

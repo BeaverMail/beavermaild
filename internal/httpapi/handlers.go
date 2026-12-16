@@ -374,7 +374,7 @@ func (s *Server) handleListAccounts(w http.ResponseWriter, r *http.Request) {
 	for _, a := range accounts {
 		role := directory.NormalizeRole(a.Role)
 		email := a.LocalPart + "@" + dom.Name
-		if p.Role == directory.RoleUser && !strings.EqualFold(email, p.Email()) {
+		if p.Role == directory.RoleUser && !directory.SameAddress(email, p.Email()) {
 			continue
 		}
 		dto := accountListDTO{

@@ -7,7 +7,12 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
+	"unicode"
+	"unicode/utf8"
+
+	"golang.org/x/text/unicode/norm"
 
 	"github.com/BeaverMail/beavermaild/internal/dnsname"
 	"github.com/BeaverMail/beavermaild/internal/storage"
@@ -33,6 +38,8 @@ type Local struct {
 	store     storage.Store
 	dataDir   string      // optional; required for TLS/DKIM domain asset paths
 	daccReady atomic.Bool // domain → account index backfilled (see ensureDomainAccountIndex)
+	canonMu   sync.Mutex  // one EnsureCanonicalNames at a time
+	canonDone atomic.Bool // stored names already in canonical form (see EnsureCanonicalNames)
 }
 
 // NewLocal returns a directory over store.
@@ -237,6 +244,9 @@ func (d *Local) lookupAccount(ctx context.Context, email string) (storage.Accoun
 }
 
 func (d *Local) lookupAccountID(ctx context.Context, email string) (uint32, error) {
+	if _, err := d.EnsureCanonicalNames(ctx); err != nil {
+		return 0, err
+	}
 	local, domain, err := splitEmail(email)
 	if err != nil {
 		return 0, err
@@ -502,12 +512,28 @@ func (d *Local) putLookup(batch *storage.Batch, kind, name string, id uint32) er
 }
 
 func splitEmail(email string) (local, domain string, err error) {
-	email = strings.TrimSpace(strings.ToLower(email))
+	email = strings.TrimSpace(email)
 	at := strings.LastIndex(email, "@")
 	if at <= 0 || at == len(email)-1 {
 		return "", "", fmt.Errorf("directory: invalid email")
 	}
-	return email[:at], email[at+1:], nil
+	return CanonicalLocalPart(email[:at]), strings.ToLower(email[at+1:]), nil
+}
+
+// SameAddress reports whether a and b name the same mailbox. Use it, never strings.EqualFold, to
+// compare identities: Unicode case folding joins addresses the directory keeps apart (sam, ſam).
+func SameAddress(a, b string) bool {
+	return CanonicalEmail(a) == CanonicalEmail(b)
+}
+
+// CanonicalEmail returns addr in the form the directory stores it (canonical local part, A-label
+// domain), so two spellings of one mailbox compare equal with ==; addr trimmed when it has no "@".
+func CanonicalEmail(addr string) string {
+	local, domain, err := splitEmail(addr)
+	if err != nil {
+		return strings.TrimSpace(addr)
+	}
+	return local + "@" + normalizeDomain(domain)
 }
 
 // normalizeDomain stores and looks up every domain as A-labels, so the U-label and A-label forms of
@@ -517,5 +543,25 @@ func normalizeDomain(name string) string {
 }
 
 func normalizeLocalPart(part string) string {
-	return strings.ToLower(strings.TrimSpace(part))
+	return CanonicalLocalPart(part)
+}
+
+// CanonicalLocalPart is the form every local part is stored and looked up in: NFC (RFC 6532 3.1)
+// with each letter folded (lower of upper), so spellings that differ only in case or composition
+// (sam and ſam, µ and μ, café composed and decomposed) are one mailbox and cannot be two accounts.
+// ASCII is plain lower case, as before.
+func CanonicalLocalPart(part string) string {
+	part = strings.TrimSpace(part)
+	ascii := true
+	for i := 0; i < len(part); i++ {
+		if part[i] >= utf8.RuneSelf {
+			ascii = false
+			break
+		}
+	}
+	if ascii {
+		return strings.ToLower(part)
+	}
+	fold := func(r rune) rune { return unicode.ToLower(unicode.ToUpper(r)) }
+	return norm.NFC.String(strings.Map(fold, norm.NFC.String(part)))
 }

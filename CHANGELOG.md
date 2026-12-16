@@ -5,6 +5,14 @@
 - Security (IDN, CVE-2026-87081 class): domain names longer than a DNS name can hold (over 1012 bytes
   of UTF-8) are no longer converted to A-labels. Punycode is quadratic in the label: a header From
   with a huge non-ASCII domain on port 25 cost seconds of CPU per message (48 KB: 1 s).
+- Security (addresses, RFC 6531 / RFC 6532 3.1): one canonical form for every address (A-label domain,
+  NFC local part with each letter case-folded), used for storage, lookup and every identity check.
+  Before, the directory used lower case and the submission checks Unicode case folding, which
+  disagree on letters such as `ſ`/`s` and `µ`/`μ`: the account `ſam` could send as the account `sam`.
+  Accounts on an IDN domain were refused (`550 5.7.1`) when the client wrote the domain in U-label.
+  Names stored by older versions move to the canonical form at start; one whose canonical form is
+  already taken is renamed `<canonical>.legacy-<id>` and logged (see `docs/server-ops.md`). The
+  submission envelope sender is the account address, not the client's spelling of it.
 - Security (SMTP submission, RFC 6409 6.3): the header `From` (every mailbox), `Sender` and the
   topmost `Resent-From` must be the authenticated account, otherwise `550 5.7.1` after the data.
   Before, an account could send mail signed with its domain's key as another tenant's address or any

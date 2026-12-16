@@ -29,6 +29,14 @@ func submissionSession(t *testing.T) (net.Conn, *bufio.Reader) {
 // submissionSessionQueue is submissionSession with the server's outbound queue.
 func submissionSessionQueue(t *testing.T) (net.Conn, *bufio.Reader, *mail.Queue) {
 	t.Helper()
+	return submissionSessionAs(t, func(context.Context, *directory.Local) (string, string) {
+		return "alice@localhost", directory.SeedPassword()
+	})
+}
+
+// submissionSessionAs is submissionSessionQueue logged in as the account setup creates.
+func submissionSessionAs(t *testing.T, setup func(context.Context, *directory.Local) (user, pass string)) (net.Conn, *bufio.Reader, *mail.Queue) {
+	t.Helper()
 	ctx := context.Background()
 	store, err := sqlite.Open(ctx, "file:"+t.TempDir()+"/store.sqlite")
 	if err != nil {
@@ -39,6 +47,7 @@ func submissionSessionQueue(t *testing.T) (net.Conn, *bufio.Reader, *mail.Queue)
 	if _, err := directory.SeedDev(ctx, dir); err != nil {
 		t.Fatal(err)
 	}
+	user, pass := setup(ctx, dir)
 	certFile, keyFile := tlstest.WritePEM(t, t.TempDir(), []string{"localhost"})
 	certs, err := tlsload.Load(certFile, keyFile, "1.2")
 	if err != nil {
@@ -64,7 +73,7 @@ func submissionSessionQueue(t *testing.T) (net.Conn, *bufio.Reader, *mail.Queue)
 	expect(t, read, "220")
 	send(t, conn, "EHLO test")
 	readEHLO(t, read, "AUTH PLAIN")
-	send(t, conn, "AUTH PLAIN "+plainCred("alice@localhost", directory.SeedPassword()))
+	send(t, conn, "AUTH PLAIN "+plainCred(user, pass))
 	expect(t, read, "235")
 	return conn, read, queue
 }
@@ -181,5 +190,51 @@ func TestRFC6409AuthorMustBeAccount(t *testing.T) {
 	entries, err := queue.ListAll(context.Background())
 	if err != nil || len(entries) != 3 {
 		t.Fatalf("queue: %v, %d entries, want 3", err, len(entries))
+	}
+}
+
+// RFC 6531 3.2, RFC 8616: the U-label and A-label forms of the account's domain are the account,
+// in MAIL FROM and in the header (RFC 6409 6.1, 6.3).
+// Spellings that fold together cannot be two accounts: TestCanonicalAccountsCollide.
+// Before: 550 5.7.1 for the U-label form; then queued with the client's spelling as return path.
+func TestRFC6531SenderIsCanonical(t *testing.T) {
+	t.Parallel()
+	conn, read, queue := submissionSessionAs(t, func(ctx context.Context, dir *directory.Local) (string, string) {
+		dom, err := dir.LookupDomain(ctx, "localhost")
+		if err != nil {
+			t.Fatal(err)
+		}
+		idn, err := dir.CreateDomain(ctx, dom.TenantID, "bücher.example")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := dir.CreateAccount(ctx, idn.ID, "bob", "secret-bob"); err != nil {
+			t.Fatal(err)
+		}
+		return "bob@xn--bcher-kva.example", "secret-bob"
+	})
+	for _, st := range []struct{ mail, from, want string }{
+		{"MAIL FROM:<bob@bücher.example> SMTPUTF8", "<bob@bücher.example>", "250"},
+		{"MAIL FROM:<BOB@xn--bcher-kva.example>", "<bob@BÜCHER.example>", "250"},
+		{"MAIL FROM:<bob@xn--bcher-kva.example>", "<bob@bucher.example>", "550 5.7.1"},
+	} {
+		send(t, conn, st.mail)
+		expect(t, read, "250")
+		send(t, conn, "RCPT TO:<carol@example.org>")
+		expect(t, read, "250")
+		send(t, conn, "DATA")
+		expect(t, read, "354")
+		send(t, conn, "From: "+st.from+"\r\nTo: <carol@example.org>\r\nSubject: hi\r\n\r\nbody\r\n.")
+		expect(t, read, st.want)
+	}
+	// The envelope carries the account address, not the client's spelling of it.
+	entries, err := queue.ListAll(context.Background())
+	if err != nil || len(entries) != 2 {
+		t.Fatalf("queue: %v, %d entries, want 2", err, len(entries))
+	}
+	for _, e := range entries {
+		if e.Msg.ReturnPath != "bob@xn--bcher-kva.example" {
+			t.Errorf("return path %q", e.Msg.ReturnPath)
+		}
 	}
 }

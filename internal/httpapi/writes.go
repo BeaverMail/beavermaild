@@ -432,7 +432,7 @@ func (s *Server) handleDeleteAccount(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	email := strings.TrimSpace(r.PathValue("email"))
-	if strings.EqualFold(email, p.Email()) {
+	if directory.SameAddress(email, p.Email()) {
 		writeError(w, http.StatusForbidden, "cannot delete own account")
 		return
 	}
@@ -524,7 +524,7 @@ func (s *Server) handlePatchAccount(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "quota store unavailable")
 		return
 	}
-	self := strings.EqualFold(email, p.Email())
+	self := directory.SameAddress(email, p.Email())
 	if self && req.Password != nil {
 		writeError(w, http.StatusForbidden, "cannot reset own password via admin api")
 		return

@@ -951,15 +951,19 @@ func (s *session) finishAuth(ctx context.Context, user, pass string) error {
 	return s.writef(replyAuthOK)
 }
 
-// senderAllowed reports whether mailFrom matches the authenticated account (aliases later).
+// senderAllowed reports whether mailFrom is the authenticated account (aliases later), compared in
+// the directory's canonical form: an A-label or U-label domain is the same account, and an address
+// that is another account's (sam, ſam) never folds into this one.
 func senderAllowed(p directory.Principal, mailFrom string) bool {
-	return strings.EqualFold(mailFrom, p.Email())
+	return directory.SameAddress(mailFrom, p.Email())
 }
 
-// resolveSubmissionMailFrom accepts the client envelope sender or substitutes placeholders (e.g. Claws unknown@localhost).
+// resolveSubmissionMailFrom accepts the client envelope sender or substitutes placeholders (e.g.
+// Claws unknown@localhost). Either way the envelope carries the account address as the directory
+// stores it (A-label domain, canonical local part), not the client's spelling of it.
 func resolveSubmissionMailFrom(p directory.Principal, mailFrom string) (string, bool) {
 	if senderAllowed(p, mailFrom) {
-		return normalizeEnvelopeAddress(mailFrom), true
+		return p.Email(), true
 	}
 	if placeholderSender(mailFrom) {
 		return normalizeEnvelopeAddress(p.Email()), true

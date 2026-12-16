@@ -72,6 +72,14 @@ func Open(ctx context.Context, log *slog.Logger, cfg *config.Config) (*App, erro
 	blobs := blob.NewFS(cfg.BlobDir())
 	dir := directory.NewLocal(store)
 	dir.SetDataDir(cfg.DataDir)
+	renamed, err := dir.EnsureCanonicalNames(ctx)
+	if err != nil {
+		_ = store.Close()
+		return nil, fmt.Errorf("directory: canonical names: %w", err)
+	}
+	for _, r := range renamed {
+		log.Warn("directory: name renamed, its canonical form (RFC 6532 3.1) belongs to another account or alias", "rename", r)
+	}
 	inbox := mail.NewInbox(store, blobs)
 	inbox.SetQuotaDefaults(mail.QuotaDefaults{
 		StorageBytes: cfg.Quota.DefaultStorageBytes,

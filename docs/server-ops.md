@@ -100,6 +100,24 @@ BODYSTRUCTURE, `BODY[n]` and `BINARY[n]` read a message's MIME structure down to
 so no byte is lost. A multipart with no close delimiter ends at the end of its body (RFC 2046 5.1.2).
 The antispam plugin reads the same structure.
 
+## Address matching (RFC 6531, RFC 6532 3.1)
+
+Every address is matched in one canonical form, for login, delivery, aliases, the submission sender
+checks and the admin API: the domain in A-label (`bücher.example` is `xn--bcher-kva.example`), the
+local part in NFC with each letter case-folded (`Sam`, `ſam` and `SAM` are one mailbox, as are `café`
+composed and decomposed). Two accounts or aliases can never differ only in that way. ASCII names
+match case-insensitively, as before.
+
+Names stored by an older version are moved to the canonical form at the first start. If the
+canonical form is already taken by another account or alias (`ſue` next to `sue`), the old one is
+renamed `<canonical>.legacy-<account id>` (`sue.legacy-901`; aliases `.legacy-alias-<n>`) and the start
+logs `directory: name renamed, its canonical form (RFC 6532 3.1) belongs to another account or alias`
+with both names. The renamed record works like any other: rename it in your tooling, or delete it
+by its new name. Do not delete by the old spelling: it now names the other account.
+
+The submission envelope sender is always the account address in this form, whatever spelling of
+it the client wrote in `MAIL FROM`.
+
 ## Submission header fixes (RFC 6409 §8)
 
 On authenticated submission (`:587`/`:465`) a missing or malformed `Message-ID` is added or

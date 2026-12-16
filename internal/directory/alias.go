@@ -31,6 +31,9 @@ func aliasKey(domainID uint32, localPart string) []byte {
 }
 
 func (d *Local) getAlias(ctx context.Context, domainID uint32, localPart string) (storage.Alias, error) {
+	if _, err := d.EnsureCanonicalNames(ctx); err != nil {
+		return storage.Alias{}, err
+	}
 	var a storage.Alias
 	if err := d.getRecord(ctx, aliasKey(domainID, localPart), &a); err != nil {
 		return storage.Alias{}, err
