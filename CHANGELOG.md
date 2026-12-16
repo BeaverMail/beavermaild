@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Security (IDN, CVE-2026-87081 class): domain names longer than a DNS name can hold (over 1012 bytes
+  of UTF-8) are no longer converted to A-labels. Punycode is quadratic in the label: a header From
+  with a huge non-ASCII domain on port 25 cost seconds of CPU per message (48 KB: 1 s).
 - Security (SMTP submission, RFC 6409 6.3): the header `From` (every mailbox), `Sender` and the
   topmost `Resent-From` must be the authenticated account, otherwise `550 5.7.1` after the data.
   Before, an account could send mail signed with its domain's key as another tenant's address or any

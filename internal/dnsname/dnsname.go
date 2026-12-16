@@ -11,6 +11,9 @@ import (
 // lookup is UTS 46 mapping for lookup (RFC 5891 5.2, RFC 8616): case folding, width mapping
 // (fullwidth "ｅｘａｍｐｌｅ" is "example"), Punycode. STD3 rules are off so DNS names with
 // underscore labels ("_dmarc.", "sel._domainkey.") convert too.
+// maxUnicodeName bounds the UTF-8 input of a conversion: 253 octets of A-label, 4 bytes per code point.
+const maxUnicodeName = 4 * 253
+
 var lookup = idna.New(idna.MapForLookup(), idna.StrictDomainName(false), idna.Transitional(false), idna.BidiRule())
 
 // ToASCII returns name lowercased, with every U-label as its A-label (RFC 6531 3.2: lookups and
@@ -33,6 +36,12 @@ func ToASCII(name string) string {
 	}
 	if !utf8.ValidString(name) {
 		return lowerASCII(name) // strings.ToLower would also turn the bad bytes into U+FFFD
+	}
+	// Punycode encoding is quadratic in the label (CVE-2026-87081, CVE-2026-129375): a 48 KB label
+	// costs a second, and a From domain on port 25 may fill the whole header. A name whose A-label
+	// fits the DNS (253 octets, RFC 1035 2.3.4) is at most 4 bytes per code point in UTF-8.
+	if len(name) > maxUnicodeName {
+		return strings.ToLower(name)
 	}
 	a, err := lookup.ToASCII(name)
 	if err != nil {
