@@ -167,7 +167,7 @@ func TestParseDMARCAggregateGzipAttachment(t *testing.T) {
 		"google.com!beaver.test!1609459200!1609545599!1234567890.xml.gz",
 		gzipB64(t, dmarcXML))
 	log, buf := parseLogger()
-	res := ParseReport(log, "dmarc", []byte(raw))
+	res := ParseReport(log, "dmarc", "beaver.test", []byte(raw))
 	if len(res.Problems) != 0 {
 		t.Fatalf("unexpected problems: %v", res.Problems)
 	}
@@ -194,33 +194,11 @@ func TestParseDMARCAggregateGzipAttachment(t *testing.T) {
 	if pol.Domain != "beaver.test" || pol.P != "none" || pol.PCT != 100 {
 		t.Fatalf("policy = %+v", pol)
 	}
-	recs := res.DMARC.Records
-	if len(recs) != 2 {
-		t.Fatalf("records = %d, want 2", len(recs))
-	}
-	r0 := recs[0]
-	if r0.Row.SourceIP != "203.0.113.7" || r0.Row.Count != 3 {
-		t.Fatalf("row 0 = %+v", r0.Row)
-	}
-	if r0.Row.PolicyEvaluated.DKIM != "pass" || r0.Row.PolicyEvaluated.SPF != "fail" {
-		t.Fatalf("policy_evaluated 0 = %+v", r0.Row.PolicyEvaluated)
-	}
-	if len(r0.Row.PolicyEvaluated.Reasons) != 1 || r0.Row.PolicyEvaluated.Reasons[0].Type != "forwarded" {
-		t.Fatalf("reasons 0 = %+v", r0.Row.PolicyEvaluated.Reasons)
-	}
-	if len(r0.AuthResults.DKIM) != 1 || r0.AuthResults.DKIM[0].Domain != "beaver.test" ||
-		r0.AuthResults.DKIM[0].Selector != "beaver" || r0.AuthResults.DKIM[0].Result != "pass" {
-		t.Fatalf("dkim auth 0 = %+v", r0.AuthResults.DKIM)
-	}
-	r1 := recs[1]
-	if r1.Row.PolicyEvaluated.Disposition != "reject" || r1.Row.Count != 7 {
-		t.Fatalf("row 1 = %+v", r1.Row)
-	}
-	if r1.Identifiers.HeaderFrom != "beaver.test" {
-		t.Fatalf("identifiers 1 = %+v", r1.Identifiers)
-	}
-	if len(r1.AuthResults.SPF) != 1 || r1.AuthResults.SPF[0].Domain != "spoof.example" {
-		t.Fatalf("spf auth 1 = %+v", r1.AuthResults.SPF)
+	// Records only as their sum: 3 messages DKIM pass, 7 failing both from 198.51.100.4 with the
+	// header_from of the receiving domain (spoofing).
+	want := DMARCSummary{Messages: 10, DKIMPass: 3, DMARCPass: 3, DMARCFail: 7, SpoofMessages: 7, SpoofIPs: []string{"198.51.100.4"}}
+	if got := res.DMARC.Summary; !reflect.DeepEqual(got, want) {
+		t.Fatalf("summary = %+v, want %+v", got, want)
 	}
 }
 
@@ -229,7 +207,7 @@ func TestParseTLSRPTGzipAttachment(t *testing.T) {
 	raw := reportMessage("application/octet-stream",
 		"beaver.test!beaver-2026-02-01.json.gz", gzipB64(t, tlsJSON))
 	log, buf := parseLogger()
-	res := ParseReport(log, "tls", []byte(raw))
+	res := ParseReport(log, "tls", "beaver.test", []byte(raw))
 	if len(res.Problems) != 0 {
 		t.Fatalf("unexpected problems: %v", res.Problems)
 	}
@@ -252,24 +230,10 @@ func TestParseTLSRPTGzipAttachment(t *testing.T) {
 	if rep.DateRange.StartDatetime != "2026-02-01T00:00:00Z" {
 		t.Fatalf("date range = %+v", rep.DateRange)
 	}
-	if len(rep.Policies) != 1 {
-		t.Fatalf("policies = %d, want 1", len(rep.Policies))
-	}
-	p := rep.Policies[0]
-	if p.Policy.PolicyType != "sts" || p.Policy.PolicyDomain != "beaver.test" ||
-		len(p.Policy.PolicyString) != 3 {
-		t.Fatalf("policy = %+v", p.Policy)
-	}
-	if p.Summary.TotalSuccessfulSessionCount != 42 || p.Summary.TotalFailureSessionCount != 3 {
-		t.Fatalf("summary = %+v", p.Summary)
-	}
-	if len(p.FailureDetails) != 1 {
-		t.Fatalf("failure details = %d, want 1", len(p.FailureDetails))
-	}
-	f := p.FailureDetails[0]
-	if f.ResultType != "starttls-not-supported" || f.FailedSessionCount != 3 ||
-		f.ReceivingMXHostname != "mail.beaver.test" {
-		t.Fatalf("failure = %+v", f)
+	want := TLSSummary{Policies: 1, SuccessfulSessions: 42, FailedSessions: 3,
+		MXFailures: []TLSMXFailure{{MX: "mail.beaver.test", FailedSessions: 3, ResultTypes: []string{"starttls-not-supported"}}}}
+	if got := rep.Summary; !reflect.DeepEqual(got, want) {
+		t.Fatalf("summary = %+v, want %+v", got, want)
 	}
 }
 
@@ -282,7 +246,7 @@ Content-Type: application/xml; charset="utf-8"
 
 ` + dmarcXML
 	log, buf := parseLogger()
-	res := ParseReport(log, "dmarc", []byte(raw))
+	res := ParseReport(log, "dmarc", "beaver.test", []byte(raw))
 	if len(res.Problems) != 0 || res.DMARC == nil {
 		t.Fatalf("problems = %v, dmarc = %v", res.Problems, res.DMARC)
 	}
@@ -296,7 +260,7 @@ func TestParseCorruptReport(t *testing.T) {
 	broken := reportMessage("application/gzip", "broken.xml.gz",
 		gzipB64(t, `<feedback><report_metadata><org_name>google.com</org_name>`))
 	log, buf := parseLogger()
-	res := ParseReport(log, "dmarc", []byte(broken))
+	res := ParseReport(log, "dmarc", "beaver.test", []byte(broken))
 	if len(res.Problems) == 0 {
 		t.Fatal("corrupt XML must produce a problem")
 	}
@@ -312,7 +276,7 @@ func TestParseCorruptReport(t *testing.T) {
 
 	// (b) not even a message: unknown format, problem logged.
 	log2, buf2 := parseLogger()
-	res2 := ParseReport(log2, "dmarc", []byte("\x00\x01 not a message"))
+	res2 := ParseReport(log2, "dmarc", "beaver.test", []byte("\x00\x01 not a message"))
 	if res2.Format != "unknown" || len(res2.Problems) == 0 || res2.DMARC != nil {
 		t.Fatalf("res2 = %+v", res2)
 	}
@@ -334,7 +298,7 @@ func TestParseCorruptReport(t *testing.T) {
 	if !bytes.Equal(stored, []byte(broken)) {
 		t.Fatal("stored raw report differs from the ingested message")
 	}
-	res3 := ParseReport(log2, "dmarc", stored)
+	res3 := ParseReport(log2, "dmarc", "beaver.test", stored)
 	if len(res3.Problems) == 0 || res3.DMARC != nil {
 		t.Fatalf("stored corrupt report must parse with problems: %+v", res3)
 	}
@@ -357,7 +321,7 @@ func TestParseReportGzipBomb(t *testing.T) {
 	_ = zw.Close()
 	raw := reportMessage("application/gzip", "bomb.xml.gz", base64.StdEncoding.EncodeToString(buf.Bytes()))
 	log, _ := parseLogger()
-	res := ParseReport(log, "dmarc", []byte(raw))
+	res := ParseReport(log, "dmarc", "beaver.test", []byte(raw))
 	if res.DMARC != nil || !strings.Contains(strings.Join(res.Problems, ";"), "over 32 MiB") {
 		t.Fatalf("parsed %v, problems %v", res.DMARC != nil, res.Problems)
 	}
@@ -407,11 +371,11 @@ func TestParseStoredReportCacheRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	first := ParseStoredReport(nil, "dmarc", path)
+	first := ParseStoredReport(nil, "dmarc", "beaver.test", path)
 	if first.DMARC == nil {
 		t.Fatalf("not parsed: %v", first.Problems)
 	}
-	if again := ParseStoredReport(nil, "dmarc", path); !reflect.DeepEqual(again, first) {
+	if again := ParseStoredReport(nil, "dmarc", "beaver.test", path); !reflect.DeepEqual(again, first) {
 		t.Fatalf("cache round trip differs:\n%+v\n%+v", again.DMARC, first.DMARC)
 	}
 }

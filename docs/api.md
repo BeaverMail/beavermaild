@@ -168,9 +168,11 @@ Empty or false optional fields are omitted.
 
 **Reports**: each item has `kind` (`dmarc`|`tls`), `from`, `to`, `received_at`, `content_type`, `format`, `file`,
 `parsed`, `problems?`. The `dmarc` aggregate (`reports`, `messages`, `dkim_pass`, `spf_pass`, `dmarc_pass`,
-`dmarc_fail`, `spoofing:{messages, source_ips}`) and the `tls` aggregate (`reports`, `successful_sessions`,
-`failed_sessions`, `mx_failures:[{mx, failed_sessions, result_types}]`) are present only when at least one report of
-that kind parsed.
+`dmarc_fail`, `spoofing:{messages, source_ips, source_ips_truncated?}`) and the `tls` aggregate (`reports`,
+`successful_sessions`, `failed_sessions`, `mx_failures:[{mx, failed_sessions, result_types}]`,
+`mx_failures_truncated?`) are present only when at least one report of that kind parsed.
+`source_ips` and `mx_failures` hold at most 100 distinct values (16 result types per MX, names cut at 255 bytes):
+report senders choose them, so past that the list stops and `*_truncated` is `true`; the counts stay exact.
 
 ### Accounts
 

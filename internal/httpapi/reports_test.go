@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strings"
 	"testing"
 
 	"github.com/BeaverMail/beavermaild/internal/directory"
@@ -184,6 +185,7 @@ type reportsOut struct {
 		Spoofing  struct {
 			Messages  int      `json:"messages"`
 			SourceIPs []string `json:"source_ips"`
+			Truncated bool     `json:"source_ips_truncated"`
 		} `json:"spoofing"`
 	} `json:"dmarc"`
 	TLS *struct {
@@ -365,5 +367,44 @@ func TestDomainReportsAuth(t *testing.T) {
 		if _, ok := keys[key]; ok {
 			t.Fatalf("aggregates key %q present in empty-store response: %s", key, raw)
 		}
+	}
+}
+
+// RFC 9990 8.1: the listing folds reports one at a time into bounded totals. Before: every report's
+// records were held at once, and the spoofing IP list grew with whatever senders wrote.
+func TestDomainReportsManyReportsBounded(t *testing.T) {
+	t.Parallel()
+	srv, dir := newTestAPI(t)
+	dataDir := t.TempDir()
+	dir.SetDataDir(dataDir)
+	dom, err := dir.LookupDomain(context.Background(), "api.test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	token := login(t, srv, "admin@api.test", "secret")
+	const reports = 60
+	for i := range reports {
+		var x strings.Builder
+		fmt.Fprintf(&x, "<feedback><report_metadata><report_id>r%d</report_id></report_metadata><policy_published><domain>api.test</domain></policy_published>", i)
+		for j := range 5 { // 300 distinct spoofing sources in all
+			fmt.Fprintf(&x, "<record><row><source_ip>192.0.2.%d</source_ip><count>1</count><policy_evaluated><dkim>fail</dkim><spf>fail</spf></policy_evaluated></row><identifiers><header_from>api.test</header_from></identifiers></record>", (i*5+j)%256)
+			fmt.Fprintf(&x, "<record><row><source_ip>2001:db8::%x</source_ip><count>1</count><policy_evaluated><dkim>fail</dkim><spf>fail</spf></policy_evaluated></row><identifiers><header_from>api.test</header_from></identifiers></record>", i*5+j)
+		}
+		x.WriteString("</feedback>")
+		raw := fixtureMessage("application/gzip", "r.xml.gz", fixtureGzipB64(t, x.String()))
+		if _, err := directory.SaveDomainReport(dataDir, dom.ID, "dmarc", "r@example.org", "dmarc-reports@api.test", []byte(raw)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	code, out, body := getReports(t, srv, token, "api.test")
+	if code != http.StatusOK {
+		t.Fatalf("code %d: %s", code, body)
+	}
+	d := out.DMARC
+	if d == nil || d.Reports != reports || d.Messages != reports*10 || d.Spoofing.Messages != reports*10 {
+		t.Fatalf("totals %+v", d)
+	}
+	if len(d.Spoofing.SourceIPs) != 100 || !d.Spoofing.Truncated {
+		t.Fatalf("%d spoofing IPs, truncated %v: want 100, true", len(d.Spoofing.SourceIPs), d.Spoofing.Truncated)
 	}
 }

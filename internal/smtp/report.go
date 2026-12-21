@@ -37,6 +37,6 @@ func (s *session) storeReport(ctx context.Context, t rcptTarget, header []byte) 
 	if err != nil {
 		return err
 	}
-	directory.ParseStoredReport(s.log, t.report, path) // parse once on arrival (bounded), cached for listings
+	directory.ParseStoredReport(s.log, t.report, dom.Name, path) // parse once on arrival (bounded), cached for listings
 	return nil
 }

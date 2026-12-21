@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Security (DMARC/TLS-RPT reports, RFC 9990 8.1): reports are read one record at a time and kept only
+  as a summary. Before, every record was kept: 1000 reports of 143 KiB each (100k records apiece,
+  sendable by anyone to `dmarc-reports@`) made one listing of the domain's reports need about 17 GB,
+  enough to kill the server. At most two reports are parsed at once. In the API, `spoofing.source_ips`
+  and `mx_failures` hold at most 100 values, with `source_ips_truncated` / `mx_failures_truncated`
+  when cut. Parse problems are kept to 10 of at most 200 bytes each (they quote the report), and a
+  content type longer than RFC 6838 allows is not stored. Existing reports are summarized again from
+  the raw message on first listing.
 - Security (IDN, CVE-2026-87081 class): domain names longer than a DNS name can hold (over 1012 bytes
   of UTF-8) are no longer converted to A-labels. Punycode is quadratic in the label: a header From
   with a huge non-ASCII domain on port 25 cost seconds of CPU per message (48 KB: 1 s).

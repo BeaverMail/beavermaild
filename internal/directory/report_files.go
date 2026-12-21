@@ -167,7 +167,7 @@ type StoredReport struct {
 }
 
 // parsedCacheVersion changes whenever ParseReport's output changes, so older caches are parsed again.
-const parsedCacheVersion = 1
+const parsedCacheVersion = 2 // 2: summaries instead of every record
 
 type parsedCache struct {
 	Version int          `json:"version"`
@@ -177,8 +177,8 @@ type parsedCache struct {
 // ParseStoredReport returns the parse of the raw report at rawPath, from the cache file beside it
 // when present, else parsing it and writing the cache. A report is decompressed once, not on every
 // listing: anyone can fill the store, and each listing used to expand every report again
-// (RFC 9990 8.1). The raw message is never modified.
-func ParseStoredReport(log *slog.Logger, kind, rawPath string) ParsedReport {
+// (RFC 9990 8.1). The raw message is never modified. domain is the domain the report was sent to.
+func ParseStoredReport(log *slog.Logger, kind, domain, rawPath string) ParsedReport {
 	cachePath := strings.TrimSuffix(rawPath, ".eml") + ".parsed.json"
 	if b, err := os.ReadFile(cachePath); err == nil {
 		var c parsedCache
@@ -190,7 +190,7 @@ func ParseStoredReport(log *slog.Logger, kind, rawPath string) ParsedReport {
 	if err != nil {
 		return ParsedReport{Kind: kind, Format: "unknown", Problems: []string{"raw message unreadable: " + err.Error()}}
 	}
-	res := ParseReport(log, kind, raw)
+	res := ParseReport(log, kind, domain, raw)
 	if b, err := json.Marshal(parsedCache{parsedCacheVersion, res}); err == nil {
 		_ = os.WriteFile(cachePath, b, 0o600) // without the cache the next listing parses again
 	}
@@ -257,7 +257,9 @@ func contentTypeOfFile(path string) string {
 		return ""
 	}
 	ct, _, err := mime.ParseMediaType(msg.Header.Get("Content-Type"))
-	if err != nil {
+	// RFC 6838 4.2: type and subtype are at most 127 characters each. A longer one names no media
+	// type, and it would be repeated for this report in every listing.
+	if err != nil || len(ct) > 127+1+127 {
 		return ""
 	}
 	return ct

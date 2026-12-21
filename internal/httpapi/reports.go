@@ -34,23 +34,19 @@ type dmarcAggs struct {
 
 type spoofAggs struct {
 	Messages  int      `json:"messages"`
-	SourceIPs []string `json:"source_ips,omitempty"`
+	SourceIPs []string `json:"source_ips,omitempty"` // at most 100 (values chosen by report senders)
+	Truncated bool     `json:"source_ips_truncated,omitempty"`
 }
 
 // tlsAggs aggregates TLS-RPT session outcomes over parsed reports only. Per-MX
 // failures come from failure-details (optional in the report), so their sum can be
 // lower than FailedSessions from the summaries.
 type tlsAggs struct {
-	Reports            int            `json:"reports"`
-	SuccessfulSessions int            `json:"successful_sessions"`
-	FailedSessions     int            `json:"failed_sessions"`
-	MXFailures         []tlsMXFailure `json:"mx_failures,omitempty"`
-}
-
-type tlsMXFailure struct {
-	MX             string   `json:"mx"`
-	FailedSessions int      `json:"failed_sessions"`
-	ResultTypes    []string `json:"result_types"`
+	Reports            int                      `json:"reports"`
+	SuccessfulSessions int                      `json:"successful_sessions"`
+	FailedSessions     int                      `json:"failed_sessions"`
+	MXFailures         []directory.TLSMXFailure `json:"mx_failures,omitempty"` // at most 100
+	Truncated          bool                     `json:"mx_failures_truncated,omitempty"`
 }
 
 // handleDomainReports lists the stored reports of a domain with aggregates computed
@@ -82,132 +78,50 @@ func (s *Server) handleDomainReports(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "list reports failed")
 		return
 	}
+	// One report at a time, folded into the totals: a listing holds summaries, never every report's
+	// records (anyone can fill the store, RFC 9990 8.1).
 	items := make([]reportItem, 0, len(stored))
-	parsed := make([]directory.ParsedReport, 0, len(stored))
+	var dmarcReports, tlsReports int
+	var dmarcSum directory.DMARCSummary
+	var tlsSum directory.TLSSummary
 	for _, st := range stored {
-		res := directory.ParseStoredReport(s.log, st.Meta.Kind, st.Path)
+		res := directory.ParseStoredReport(s.log, st.Meta.Kind, dom.Name, st.Path)
 		problems := append(append([]string{}, st.Problems...), res.Problems...)
 		items = append(items, reportItem{
 			ReportMeta: st.Meta,
 			Parsed:     res.DMARC != nil || res.TLS != nil,
 			Problems:   problems,
 		})
-		parsed = append(parsed, res)
+		if res.DMARC != nil {
+			dmarcReports++
+			dmarcSum.Merge(res.DMARC.Summary)
+		}
+		if res.TLS != nil {
+			tlsReports++
+			tlsSum.Merge(res.TLS.Summary)
+		}
 	}
 	// Aggregates keys are omitted entirely (not null) when no report of that kind
 	// parsed: the wire contract matches api.ts's optional dmarc?/tls? fields.
 	resp := map[string]any{"domain": dom.Name, "reports": items}
-	if d := aggregateDMARC(dom.Name, parsed); d != nil {
-		resp["dmarc"] = d
+	if dmarcReports > 0 {
+		sort.Strings(dmarcSum.SpoofIPs)
+		resp["dmarc"] = dmarcAggs{
+			Reports: dmarcReports, Messages: dmarcSum.Messages,
+			DKIMPass: dmarcSum.DKIMPass, SPFPass: dmarcSum.SPFPass,
+			DMARCPass: dmarcSum.DMARCPass, DMARCFail: dmarcSum.DMARCFail,
+			Spoofing: spoofAggs{Messages: dmarcSum.SpoofMessages, SourceIPs: dmarcSum.SpoofIPs, Truncated: dmarcSum.SpoofIPsTruncated},
+		}
 	}
-	if t := aggregateTLS(parsed); t != nil {
-		resp["tls"] = t
+	if tlsReports > 0 {
+		sort.Slice(tlsSum.MXFailures, func(i, j int) bool { return tlsSum.MXFailures[i].MX < tlsSum.MXFailures[j].MX })
+		for i := range tlsSum.MXFailures {
+			sort.Strings(tlsSum.MXFailures[i].ResultTypes)
+		}
+		resp["tls"] = tlsAggs{
+			Reports: tlsReports, SuccessfulSessions: tlsSum.SuccessfulSessions, FailedSessions: tlsSum.FailedSessions,
+			MXFailures: tlsSum.MXFailures, Truncated: tlsSum.MXFailuresTrunc,
+		}
 	}
 	writeJSON(w, http.StatusOK, resp)
-}
-
-// aggregateDMARC returns the DMARC aggregates or nil when no report parsed (never
-// zero-filled aggregates over unparsed data).
-func aggregateDMARC(domain string, parsed []directory.ParsedReport) *dmarcAggs {
-	var agg *dmarcAggs
-	seen := map[string]bool{}
-	for _, p := range parsed {
-		if p.DMARC == nil {
-			continue
-		}
-		if agg == nil {
-			agg = &dmarcAggs{}
-		}
-		agg.Reports++
-		for _, rec := range p.DMARC.Records {
-			n := rec.Row.Count
-			dkim := strings.EqualFold(rec.Row.PolicyEvaluated.DKIM, "pass")
-			spf := strings.EqualFold(rec.Row.PolicyEvaluated.SPF, "pass")
-			agg.Messages += n
-			if dkim {
-				agg.DKIMPass += n
-			}
-			if spf {
-				agg.SPFPass += n
-			}
-			if dkim || spf {
-				agg.DMARCPass += n
-				continue
-			}
-			agg.DMARCFail += n
-			if !headerFromInDomain(rec.Identifiers.HeaderFrom, domain) {
-				continue
-			}
-			agg.Spoofing.Messages += n
-			ip := rec.Row.SourceIP
-			if ip != "" && !seen[ip] {
-				seen[ip] = true
-				agg.Spoofing.SourceIPs = append(agg.Spoofing.SourceIPs, ip)
-			}
-		}
-	}
-	if agg != nil {
-		sort.Strings(agg.Spoofing.SourceIPs)
-	}
-	return agg
-}
-
-// headerFromInDomain reports whether headerFrom is the domain or a subdomain of it.
-func headerFromInDomain(headerFrom, domain string) bool {
-	h := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(headerFrom)), ".")
-	d := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(domain)), ".")
-	return d != "" && (h == d || strings.HasSuffix(h, "."+d))
-}
-
-// aggregateTLS returns the TLS-RPT aggregates or nil when no report parsed.
-func aggregateTLS(parsed []directory.ParsedReport) *tlsAggs {
-	var agg *tlsAggs
-	idx := map[string]int{}
-	for _, p := range parsed {
-		if p.TLS == nil {
-			continue
-		}
-		if agg == nil {
-			agg = &tlsAggs{}
-		}
-		agg.Reports++
-		for _, pol := range p.TLS.Policies {
-			agg.SuccessfulSessions += pol.Summary.TotalSuccessfulSessionCount
-			agg.FailedSessions += pol.Summary.TotalFailureSessionCount
-			for _, f := range pol.FailureDetails {
-				mx := f.ReceivingMXHostname
-				if mx == "" {
-					mx = f.ReceivingMXIP
-				}
-				if mx == "" {
-					mx = "unknown"
-				}
-				i, ok := idx[mx]
-				if !ok {
-					i = len(agg.MXFailures)
-					idx[mx] = i
-					agg.MXFailures = append(agg.MXFailures, tlsMXFailure{MX: mx})
-				}
-				agg.MXFailures[i].FailedSessions += f.FailedSessionCount
-				agg.MXFailures[i].ResultTypes = appendUnique(agg.MXFailures[i].ResultTypes, f.ResultType)
-			}
-		}
-	}
-	if agg != nil {
-		sort.Slice(agg.MXFailures, func(i, j int) bool { return agg.MXFailures[i].MX < agg.MXFailures[j].MX })
-		for i := range agg.MXFailures {
-			sort.Strings(agg.MXFailures[i].ResultTypes)
-		}
-	}
-	return agg
-}
-
-// appendUnique appends v to xs unless already present.
-func appendUnique(xs []string, v string) []string {
-	for _, x := range xs {
-		if x == v {
-			return xs
-		}
-	}
-	return append(xs, v)
 }

@@ -100,7 +100,7 @@ func TestParseStoredReportCache(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	first := ParseStoredReport(nil, "dmarc", path)
+	first := ParseStoredReport(nil, "dmarc", "beaver.test", path)
 	cache := strings.TrimSuffix(path, ".eml") + ".parsed.json"
 	if _, err := os.Stat(cache); err != nil {
 		t.Fatalf("no cache: %v", err)
@@ -108,7 +108,7 @@ func TestParseStoredReportCache(t *testing.T) {
 	if err := os.WriteFile(path, []byte("changed"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if again := ParseStoredReport(nil, "dmarc", path); !reflect.DeepEqual(again, first) {
+	if again := ParseStoredReport(nil, "dmarc", "beaver.test", path); !reflect.DeepEqual(again, first) {
 		t.Fatalf("cache not used: %+v vs %+v", again, first)
 	}
 	if err := pruneReports(filepath.Dir(path), 0, 0); err != nil {
@@ -116,5 +116,30 @@ func TestParseStoredReportCache(t *testing.T) {
 	}
 	if _, err := os.Stat(cache); !os.IsNotExist(err) {
 		t.Fatalf("cache kept after prune: %v", err)
+	}
+}
+
+// The stored content type comes from the message: one over RFC 6838's 127+127 characters is no media
+// type and is not kept (it was repeated, whole, for this report in every listing).
+func TestSaveDomainReportContentTypeBounded(t *testing.T) {
+	t.Parallel()
+	dataDir := t.TempDir()
+	for _, ct := range []string{"application/gzip", "application/" + strings.Repeat("x", 1<<16)} {
+		raw := []byte("Content-Type: " + ct + "\r\n\r\nbody")
+		if _, err := SaveDomainReport(dataDir, 7, "dmarc", "a@b.test", "dmarc-reports@x.test", raw); err != nil {
+			t.Fatal(err)
+		}
+	}
+	stored, err := ListDomainReports(dataDir, 7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, st := range stored {
+		if len(st.Meta.ContentType) > 255 {
+			t.Fatalf("content type of %d bytes kept", len(st.Meta.ContentType))
+		}
+	}
+	if len(stored) != 2 {
+		t.Fatalf("%d reports, want 2", len(stored))
 	}
 }

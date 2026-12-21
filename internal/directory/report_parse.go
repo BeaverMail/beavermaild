@@ -34,13 +34,19 @@ type ParsedReport struct {
 	Problems []string      `json:"problems,omitempty"` // non-fatal parse issues, also logged at Warn
 }
 
-// ParseReport parses one raw report message of the given kind ("dmarc" or "tls")
-// into a typed report. Errors never abort: each problem is appended to Problems and
+// ParseReport parses one raw report message of the given kind ("dmarc" or "tls"), received for
+// domain, into a typed report. Errors never abort: each problem is appended to Problems and
 // logged at Warn, and the raw message remains the source of truth.
-func ParseReport(log *slog.Logger, kind string, raw []byte) ParsedReport {
+//
+// Records are read one at a time and folded into a summary, never kept: anyone can send a report,
+// and 143 KiB of gzip held 100k records, 17 MiB in memory once parsed (RFC 9990 8.1). At most
+// parseSlots reports are parsed at once, server-wide, so senders in parallel do not add up.
+func ParseReport(log *slog.Logger, kind, domain string, raw []byte) ParsedReport {
 	if log == nil {
 		log = slog.Default()
 	}
+	parseSlots <- struct{}{}
+	defer func() { <-parseSlots }()
 	res := ParsedReport{Kind: kind, Format: "unknown"}
 	want := expectedReportFormat(kind)
 	if want == "" {
@@ -54,7 +60,7 @@ func ParseReport(log *slog.Logger, kind string, raw []byte) ParsedReport {
 			continue
 		}
 		res.Format = format
-		if err := res.parsePayload(format, p.data); err != nil {
+		if err := res.parsePayload(format, domain, p.data); err != nil {
 			res.Problems = append(res.Problems, format+": "+err.Error())
 			continue
 		}
@@ -63,10 +69,37 @@ func ParseReport(log *slog.Logger, kind string, raw []byte) ParsedReport {
 	if want != "" && res.DMARC == nil && res.TLS == nil && len(res.Problems) == 0 {
 		res.Problems = append(res.Problems, fmt.Sprintf("no %s payload found in message", want))
 	}
+	res.Problems = boundProblems(res.Problems)
 	for _, p := range res.Problems {
 		log.Warn("report parse", "kind", kind, "problem", p)
 	}
 	return res
+}
+
+// Problems quote parser errors, and those quote the report (an XML error names the element): a
+// 1 MiB element name was a 1 MiB problem, in the cache, the log and every listing; 20000 broken
+// parts were 20000 log lines. Each is cut, and only the first few are kept.
+const (
+	maxProblems     = 10
+	maxProblemBytes = 200
+)
+
+func boundProblems(ps []string) []string {
+	out := make([]string, 0, min(len(ps), maxProblems+1))
+	for i, p := range ps {
+		if i == maxProblems {
+			out = append(out, fmt.Sprintf("%d more problems", len(ps)-maxProblems))
+			break
+		}
+		if len(p) > maxProblemBytes {
+			p = strings.ToValidUTF8(p[:maxProblemBytes], "") + "..."
+		}
+		out = append(out, p)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 // expectedReportFormat maps a report kind to its payload format.
@@ -80,30 +113,139 @@ func expectedReportFormat(kind string) string {
 	return ""
 }
 
+// parseSlots bounds the reports parsed at once (each up to maxReportPayload of XML or JSON).
+var parseSlots = make(chan struct{}, 2)
+
 // parsePayload decodes data into the struct matching format. The result pointer is
 // only set on success; a document that is not actually a report is rejected.
-func (r *ParsedReport) parsePayload(format string, data []byte) error {
+func (r *ParsedReport) parsePayload(format, domain string, data []byte) error {
 	switch format {
 	case "xml":
-		var rep DMARCReport
-		if err := xml.Unmarshal(data, &rep); err != nil {
+		rep, err := parseDMARC(data, domain)
+		if err != nil {
 			return err
 		}
 		if rep.ReportMetadata.ReportID == "" && rep.PolicyPublished.Domain == "" {
 			return errors.New("not a DMARC aggregate report")
 		}
-		r.DMARC = &rep
+		r.DMARC = rep
 	case "json":
-		var rep TLSRPTReport
-		if err := json.Unmarshal(data, &rep); err != nil {
+		rep, err := parseTLSRPT(data)
+		if err != nil {
 			return err
 		}
-		if rep.OrganizationName == "" && rep.ReportID == "" && len(rep.Policies) == 0 {
+		if rep.OrganizationName == "" && rep.ReportID == "" && rep.Summary.Policies == 0 {
 			return errors.New("not a TLS-RPT report")
 		}
-		r.TLS = &rep
+		r.TLS = rep
 	}
 	return nil
+}
+
+// parseDMARC reads an aggregate report element by element: metadata and policy as they are, each
+// record folded into the summary and dropped.
+func parseDMARC(data []byte, domain string) (*DMARCReport, error) {
+	dec := xml.NewDecoder(bytes.NewReader(data))
+	rep := &DMARCReport{}
+	depth := 0
+	for {
+		tok, err := dec.Token()
+		if errors.Is(err, io.EOF) {
+			return rep, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		switch t := tok.(type) {
+		case xml.EndElement:
+			depth--
+		case xml.StartElement:
+			if depth++; depth != 2 { // children of the root element, whatever its name
+				continue
+			}
+			switch t.Name.Local {
+			case "report_metadata":
+				err = dec.DecodeElement(&rep.ReportMetadata, &t)
+			case "policy_published":
+				err = dec.DecodeElement(&rep.PolicyPublished, &t)
+			case "record":
+				var rec DMARCRecord
+				if err = dec.DecodeElement(&rec, &t); err == nil {
+					rep.Summary.add(rec, domain)
+				}
+			default:
+				err = dec.Skip()
+			}
+			if err != nil {
+				return nil, err
+			}
+			depth-- // DecodeElement and Skip consumed the end element
+		}
+	}
+}
+
+// parseTLSRPT reads a TLS-RPT report key by key: each policy folded into the summary and dropped.
+// Keys match without regard to case, as encoding/json does.
+func parseTLSRPT(data []byte) (*TLSRPTReport, error) {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	if tok, err := dec.Token(); err != nil || tok != json.Delim('{') {
+		return nil, errors.New("not a JSON object")
+	}
+	rep := &TLSRPTReport{}
+	for dec.More() {
+		tok, err := dec.Token()
+		if err != nil {
+			return nil, err
+		}
+		key, _ := tok.(string)
+		switch strings.ToLower(key) {
+		case "organization-name":
+			err = dec.Decode(&rep.OrganizationName)
+		case "date-range":
+			err = dec.Decode(&rep.DateRange)
+		case "contact-info":
+			err = dec.Decode(&rep.ContactInfo)
+		case "report-id":
+			err = dec.Decode(&rep.ReportID)
+		case "policies":
+			err = decodeArray(dec, func() error {
+				var p TLSRPTPolicy
+				if err := dec.Decode(&p); err != nil {
+					return err
+				}
+				rep.Summary.add(p)
+				return nil
+			})
+		default:
+			var skip json.RawMessage
+			err = dec.Decode(&skip)
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
+	if _, err := dec.Token(); err != nil { // the closing brace
+		return nil, err
+	}
+	return rep, nil
+}
+
+// decodeArray calls each for every element of the JSON array at dec; null is an empty array.
+func decodeArray(dec *json.Decoder, each func() error) error {
+	tok, err := dec.Token()
+	if err != nil || tok == nil {
+		return err
+	}
+	if tok != json.Delim('[') {
+		return errors.New("policies is not an array")
+	}
+	for dec.More() {
+		if err := each(); err != nil {
+			return err
+		}
+	}
+	_, err = dec.Token()
+	return err
 }
 
 // reportPayload is one decoded MIME leaf body (decompressed when gzipped).
@@ -244,12 +386,12 @@ func readAll(r io.Reader) []byte {
 	return buf.Bytes()
 }
 
-// DMARCReport is a DMARC aggregate report (RFC 7489 Appendix C). Verbatim string
-// fields stay as sent: nothing is normalized into invented values.
+// DMARCReport is a DMARC aggregate report (RFC 7489 Appendix C): metadata and policy verbatim, the
+// records only as their summary.
 type DMARCReport struct {
-	ReportMetadata  DMARCReportMetadata  `xml:"report_metadata"`
-	PolicyPublished DMARCPolicyPublished `xml:"policy_published"`
-	Records         []DMARCRecord        `xml:"record"`
+	ReportMetadata  DMARCReportMetadata  `json:"report_metadata"`
+	PolicyPublished DMARCPolicyPublished `json:"policy_published"`
+	Summary         DMARCSummary         `json:"summary"`
 }
 
 type DMARCReportMetadata struct {
@@ -323,13 +465,14 @@ type DMARCSPFAuth struct {
 	Result string `xml:"result"`
 }
 
-// TLSRPTReport is a TLS-RPT report (RFC 8460 Section 2.1/2.2).
+// TLSRPTReport is a TLS-RPT report (RFC 8460 Section 2.1/2.2): metadata verbatim, the policies only
+// as their summary.
 type TLSRPTReport struct {
 	OrganizationName string          `json:"organization-name"`
 	DateRange        TLSRPTDateRange `json:"date-range"`
 	ContactInfo      string          `json:"contact-info"`
 	ReportID         string          `json:"report-id"`
-	Policies         []TLSRPTPolicy  `json:"policies"`
+	Summary          TLSSummary      `json:"summary"`
 }
 
 type TLSRPTDateRange struct {
