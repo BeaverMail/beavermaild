@@ -17,20 +17,26 @@ var sink int
 
 // Linear must tell linear work from quadratic work.
 func TestLinear(t *testing.T) {
+	// The sums are local: some CPUs run a loop that adds to memory up to 4 times faster now and
+	// then, and linear work timed that way looked quadratic.
 	linear := func(n int) func() {
 		return func() {
+			sum := 0
 			for i := range 100 * n {
-				sink += i
+				sum += i
 			}
+			sink = sum
 		}
 	}
 	quadratic := func(n int) func() {
 		return func() {
+			sum := 0
 			for i := range n {
 				for j := range n {
-					sink += i ^ j
+					sum += i ^ j
 				}
 			}
+			sink = sum
 		}
 	}
 	r := &recorder{TB: t}
