@@ -11,6 +11,7 @@ import (
 	"github.com/BeaverMail/beavermaild/internal/directory"
 	"github.com/BeaverMail/beavermaild/internal/log"
 	"github.com/BeaverMail/beavermaild/internal/mail"
+	"github.com/BeaverMail/beavermaild/internal/storage"
 	"github.com/BeaverMail/beavermaild/internal/storage/blob"
 	"github.com/BeaverMail/beavermaild/internal/storage/sqlite"
 )
@@ -21,6 +22,7 @@ type stallRemote struct {
 	release chan struct{}
 	mu      sync.Mutex
 	done    []string
+	started int // tarpit deliveries so far
 	stalled int // tarpit deliveries in flight now
 	peak    int // highest stalled seen
 }
@@ -28,6 +30,7 @@ type stallRemote struct {
 func (r *stallRemote) DeliverRemote(ctx context.Context, _, rcptTo string, _ *mail.Outbound, _ *mail.RelayDSN) (mail.RemoteReply, error) {
 	if strings.HasSuffix(rcptTo, "tarpit.example") {
 		r.mu.Lock()
+		r.started++
 		r.stalled++
 		r.peak = max(r.peak, r.stalled)
 		r.mu.Unlock()
@@ -211,5 +214,229 @@ func TestWorkerNotificationsLeaveSlots(t *testing.T) {
 	remote.mu.Unlock()
 	if peak != mail.OutboundDSN {
 		t.Fatalf("notifications in flight at once: %d, want %d", peak, mail.OutboundDSN)
+	}
+}
+
+// One tenant's slow relay, or slow recipient domains, leave slots for the mail of the others.
+func TestWorkerTenantLeavesSlots(t *testing.T) {
+	t.Parallel()
+	for _, c := range []struct {
+		name, relay string
+		want        int
+	}{
+		{"one relay is one destination", "relay.example:25", mail.OutboundPerDestination},
+		{"many recipient domains", "", mail.OutboundPerTenant},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			ctx, cancel := context.WithCancel(context.Background())
+			store, err := sqlite.Open(ctx, "file:"+t.TempDir()+"/store.sqlite")
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = store.Close() })
+			blobs := blob.NewFS(t.TempDir() + "/blobs")
+			dir := directory.NewLocal(store)
+			tenant, err := dir.CreateTenant(ctx, "B", "", 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := dir.CreateDomainWithOpts(ctx, tenant.ID, "b.example", directory.DomainCreateOpts{RelayHost: c.relay}); err != nil {
+				t.Fatal(err)
+			}
+			q := mail.NewQueue(store, blobs)
+			for i := range 2 * mail.OutboundConcurrency {
+				if _, err := q.Enqueue(ctx, "alice@b.example", []string{fmt.Sprintf("x@d%d.tarpit.example", i)}, []byte("Subject: s\r\n\r\nslow\r\n")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			remote := &stallRemote{release: make(chan struct{})}
+			w := mail.NewWorker(log.New("error"), q, mail.NewInbox(store, blobs), dir, remote, nil, mail.TestQueuePolicy())
+			stopped := make(chan struct{})
+			go func() { w.Run(ctx); close(stopped) }()
+			defer func() { close(remote.release); cancel(); <-stopped }()
+
+			time.Sleep(200 * time.Millisecond) // several passes
+			if _, err := q.Enqueue(ctx, "a@example.net", []string{"bob@fast.example"}, []byte("Subject: f\r\n\r\nfast\r\n")); err != nil {
+				t.Fatal(err)
+			}
+			waitDelivered(t, remote, 1)
+			remote.mu.Lock()
+			peak := remote.peak
+			remote.mu.Unlock()
+			if peak != c.want {
+				t.Fatalf("deliveries of one tenant in flight at once: %d, want %d", peak, c.want)
+			}
+		})
+	}
+}
+
+// Mail that waits for its retry, or is held, takes no slot: newer mail goes out whatever its amount.
+func TestWorkerWaitingMailTakesNoSlots(t *testing.T) {
+	t.Parallel()
+	later := time.Now().Add(time.Hour).UnixMilli()
+	manyDomains := func(i int) []string { return []string{fmt.Sprintf("x@d%d.example", i)} }
+	for _, c := range []struct {
+		name, from string
+		to         func(i int) []string // the first one waits
+		n          int
+		held       bool
+	}{
+		{"many domains", "a@example.net", manyDomains, mail.OutboundConcurrency, false},
+		{"held", "a@example.net", manyDomains, mail.OutboundConcurrency, true},
+		{"same domain", "a@example.net", func(int) []string { return []string{"x@fast.example"} }, mail.OutboundPerDestination, false},
+		{"tenant relay", "alice@relayed.example", manyDomains, mail.OutboundPerDestination, false},
+		{"tenant", "alice@b.example", manyDomains, mail.OutboundPerTenant, false},
+		// In flight, but for the second recipient: the slot counts for its domain.
+		{"second recipient", "a@example.net", func(i int) []string {
+			return []string{"x@fast.example", fmt.Sprintf("y@d%d.tarpit.example", i)}
+		}, mail.OutboundPerDestination, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := context.Background()
+			store, err := sqlite.Open(ctx, "file:"+t.TempDir()+"/store.sqlite")
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = store.Close() })
+			blobs := blob.NewFS(t.TempDir() + "/blobs")
+			dir := directory.NewLocal(store)
+			tenant, err := dir.CreateTenant(ctx, "B", "", 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for name, relay := range map[string]string{"b.example": "", "relayed.example": "relay.example:25"} {
+				if _, err := dir.CreateDomainWithOpts(ctx, tenant.ID, name, directory.DomainCreateOpts{RelayHost: relay}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			q := mail.NewQueue(store, blobs)
+			enqueue := func(to ...string) mail.QueueEntry {
+				t.Helper()
+				id, err := q.Enqueue(ctx, c.from, to, []byte("Subject: s\r\n\r\nx\r\n"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				e, err := q.Get(ctx, id)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return e
+			}
+			for i := range c.n {
+				e := enqueue(c.to(i)...)
+				if c.held {
+					err = q.Hold(ctx, e.ID)
+				} else {
+					_, err = q.Update(ctx, e.ID, func(m *storage.QueueMessage) error {
+						m.Recipients[0].NextDue = later
+						return nil
+					})
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			enqueue("bob@fast.example")
+			remote := &stallRemote{release: make(chan struct{})}
+			w := mail.NewWorker(log.New("error"), q, mail.NewInbox(store, blobs), dir, remote, nil, mail.DefaultQueuePolicy())
+			finished := make(chan struct{})
+			go func() { w.ProcessOnce(ctx); close(finished) }()
+			defer func() { close(remote.release); <-finished }()
+			waitDelivered(t, remote, 1)
+			remote.mu.Lock()
+			defer remote.mu.Unlock()
+			if len(remote.done) != 1 || remote.done[0] != "bob@fast.example" {
+				t.Fatalf("delivered %v, want only the new message", remote.done)
+			}
+		})
+	}
+}
+
+// A message past its lifetime is given up at once, not when its next retry is due.
+func TestWorkerExpiresWaitingMail(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	store, err := sqlite.Open(ctx, "file:"+t.TempDir()+"/store.sqlite")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	blobs := blob.NewFS(t.TempDir() + "/blobs")
+	q := mail.NewQueue(store, blobs)
+	id, err := q.Enqueue(ctx, "a@example.net", []string{"x@d.example"}, []byte("Subject: s\r\n\r\nx\r\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	policy := mail.DefaultQueuePolicy()
+	if _, err := q.Update(ctx, id, func(m *storage.QueueMessage) error {
+		m.Created = uint64(time.Now().Add(-policy.MaxLifetime - time.Hour).Unix())
+		m.Recipients[0].NextDue = time.Now().Add(time.Hour).UnixMilli()
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	mail.NewWorker(log.New("error"), q, mail.NewInbox(store, blobs), directory.NewLocal(store), &stallRemote{}, nil, policy).ProcessOnce(ctx)
+	if left, err := q.ListPending(ctx); err != nil || len(left) != 0 {
+		t.Fatalf("still pending: %d, %v", len(left), err)
+	}
+}
+
+// hookStore calls after once, when a scan has read its entries but not yet returned.
+type hookStore struct {
+	storage.Store
+	mu    sync.Mutex
+	after func()
+}
+
+func (s *hookStore) Iterate(ctx context.Context, from, to []byte, fn func(k, v []byte) error) error {
+	err := s.Store.Iterate(ctx, from, to, fn)
+	s.mu.Lock()
+	after := s.after
+	s.after = nil
+	s.mu.Unlock()
+	if after != nil {
+		after()
+	}
+	return err
+}
+
+// A delivery that ends while the next pass reads the queue is not repeated.
+func TestWorkerDeliversOnceAcrossPasses(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	db, err := sqlite.Open(ctx, "file:"+t.TempDir()+"/store.sqlite")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	store := &hookStore{Store: db}
+	blobs := blob.NewFS(t.TempDir() + "/blobs")
+	q := mail.NewQueue(store, blobs)
+	if _, err := q.Enqueue(ctx, "a@example.net", []string{"x@tarpit.example"}, []byte("Subject: s\r\n\r\nx\r\n")); err != nil {
+		t.Fatal(err)
+	}
+	remote := &stallRemote{release: make(chan struct{})}
+	w := mail.NewWorker(log.New("error"), q, mail.NewInbox(store, blobs), directory.NewLocal(store), remote, nil, mail.DefaultQueuePolicy())
+	first := make(chan struct{})
+	go func() { w.ProcessOnce(ctx); close(first) }()
+	for deadline := time.Now().Add(3 * time.Second); ; time.Sleep(time.Millisecond) {
+		remote.mu.Lock()
+		n := remote.started
+		remote.mu.Unlock()
+		if n == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the delivery did not start")
+		}
+	}
+	store.mu.Lock()
+	store.after = func() { close(remote.release); <-first } // the first delivery ends here
+	store.mu.Unlock()
+	w.ProcessOnce(ctx)
+	if remote.started != 1 {
+		t.Fatalf("delivered %d times, want once", remote.started)
 	}
 }

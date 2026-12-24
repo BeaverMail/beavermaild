@@ -54,11 +54,12 @@ type Worker struct {
 	lastPurge time.Time
 
 	// In-flight deliveries, by entry and by destination domain (see drain).
-	mu       sync.Mutex
-	inflight map[uint32]bool
-	perDest  map[string]int
-	dsns     int // our notifications in flight
-	wg       sync.WaitGroup
+	mu        sync.Mutex
+	inflight  map[uint32]bool
+	perDest   map[string]int
+	perTenant map[uint32]int
+	dsns      int // our notifications in flight
+	wg        sync.WaitGroup
 }
 
 // NewWorker returns a queue worker. remote may be nil when only local delivery is needed.
@@ -109,10 +110,20 @@ const (
 	// OutboundDSN is how many of the slots our own notifications may hold: anyone whose SPF passes
 	// can ask for one to a domain of theirs, and make it as slow as they like.
 	OutboundDSN = OutboundConcurrency / 2
+	// OutboundPerTenant is how many a tenant other than the default one (the operator's) may hold: its
+	// relay, or the servers it writes to, can be as slow as they like too.
+	OutboundPerTenant = OutboundConcurrency / 2
 )
 
-// drain starts a delivery for every pending entry that is not already in flight, within the limits.
+// drain starts a delivery for every entry with something to do now that is not already in flight, within
+// the limits. An entry that waits for its retry, or is held, takes no slot: the oldest ones come first at
+// every pass, and would keep the newer mail out until they expire.
 func (w *Worker) drain(ctx context.Context) {
+	// Taken before the list: a delivery that ends while it is read may still look pending there, and its
+	// message would go out twice.
+	w.mu.Lock()
+	busy := maps.Clone(w.inflight)
+	w.mu.Unlock()
 	entries, err := w.queue.ListPending(ctx)
 	if err != nil {
 		w.log.Warn("queue list", slog.Any("err", err))
@@ -122,14 +133,22 @@ func (w *Worker) drain(ctx context.Context) {
 	if w.inflight == nil {
 		w.inflight = map[uint32]bool{}
 		w.perDest = map[string]int{}
+		w.perTenant = map[uint32]int{}
 	}
+	senders := map[string]storage.Domain{} // looked up once per pass
+	now := time.Now()
 	for _, e := range entries {
 		if ctx.Err() != nil || len(w.inflight) >= OutboundConcurrency {
 			break
 		}
-		dest := destination(e.Msg)
+		rcpt, due := w.nextRecipient(e.Msg, now)
+		if !due {
+			continue
+		}
+		tenant, dest := w.route(ctx, senders, e.Msg, rcpt)
 		dsn := e.Msg.ReturnPath == "" && e.Msg.SignAs == "" // a user's null-sender mail has SignAs
-		if w.inflight[e.ID] || w.perDest[dest] >= OutboundPerDestination || dsn && w.dsns >= OutboundDSN {
+		if busy[e.ID] || w.inflight[e.ID] || w.perDest[dest] >= OutboundPerDestination || dsn && w.dsns >= OutboundDSN ||
+			tenant > directory.DefaultTenantID && w.perTenant[tenant] >= OutboundPerTenant {
 			continue
 		}
 		if dsn {
@@ -137,12 +156,14 @@ func (w *Worker) drain(ctx context.Context) {
 		}
 		w.inflight[e.ID] = true
 		w.perDest[dest]++
+		w.perTenant[tenant]++
 		w.wg.Add(1)
 		go func() {
 			defer func() {
 				w.mu.Lock()
 				delete(w.inflight, e.ID)
 				w.perDest[dest]--
+				w.perTenant[tenant]--
 				if dsn {
 					w.dsns--
 				}
@@ -158,17 +179,40 @@ func (w *Worker) drain(ctx context.Context) {
 	w.purgeCompleted(ctx, time.Now())
 }
 
-// destination is the domain of the entry's first pending recipient: the concurrency bucket.
-func destination(msg storage.QueueMessage) string {
+// route returns the sender's tenant (0 when it is not hosted here) and the concurrency bucket: the relay
+// of the sender's domain, when that is where the message goes, or the domain of rcpt.
+func (w *Worker) route(ctx context.Context, senders map[string]storage.Domain, msg storage.QueueMessage, rcpt string) (tenant uint32, dest string) {
+	dest = strings.ToLower(rcpt[strings.LastIndexByte(rcpt, '@')+1:])
+	sender := cmp.Or(msg.ReturnPath, msg.SignAs)
+	name := sender[strings.LastIndexByte(sender, '@')+1:]
+	if w.dir == nil || name == "" {
+		return 0, dest
+	}
+	dom, ok := senders[name]
+	if !ok {
+		dom, _ = w.dir.LookupDomain(ctx, name) // not hosted, or unreadable now: no limit of its own
+		senders[name] = dom
+	}
+	// A null sender goes by the global route (see DeliverRemote).
+	if relay := strings.TrimSpace(dom.RelayHost); relay != "" && msg.ReturnPath != "" {
+		dest = fmt.Sprintf("relay %d %s", dom.TenantID, strings.ToLower(relay))
+	}
+	return dom.TenantID, dest
+}
+
+// nextRecipient is the first recipient to try now, whose domain is the concurrency bucket; due is false
+// when a pass has nothing to do for msg. An expired message is due whatever its retry times.
+func (w *Worker) nextRecipient(msg storage.QueueMessage, now time.Time) (address string, due bool) {
+	if IsHeld(msg) {
+		return "", false
+	}
+	expired := w.policy.Expired(time.Unix(int64(msg.Created), 0), now)
 	for _, r := range msg.Recipients {
-		if recipientPending(r) {
-			if at := strings.LastIndexByte(r.Address, '@'); at >= 0 {
-				return strings.ToLower(r.Address[at+1:])
-			}
-			return ""
+		if recipientPending(r) && (expired || w.policy.ReadyForAttempt(r.NextDue, now)) {
+			return r.Address, true
 		}
 	}
-	return ""
+	return "", false
 }
 
 // purgeInterval bounds how often finished entries are scanned for expiry.
@@ -200,26 +244,57 @@ func (w *Worker) purgeCompleted(ctx context.Context, now time.Time) {
 	}
 }
 
-// finishEntry keeps a message with no pending recipients as history, or deletes it when retention is off.
-func (w *Worker) finishEntry(ctx context.Context, id uint32, msg storage.QueueMessage, now time.Time) error {
-	if w.policy.KeepCompleted <= 0 {
-		return w.queue.Delete(ctx, id)
+// errNotNow stops a claim: nothing to do for that recipient.
+var errNotNow = errors.New("mail: recipient not due")
+
+// errNotPrepared is what the sender reads when the message cannot be read or signed; the log has the cause.
+var errNotPrepared = errors.New("the sending server could not prepare the message")
+
+// claim stores what mark changes in the entry before anything is sent to recipient i. If the store cannot be
+// written (disk full), nothing is sent: the outcome could not be stored either, and the recipient would get
+// a copy at every pass. ok is false when mark says so, or the message was canceled or held meanwhile, or
+// the recipient is no longer pending.
+func (w *Worker) claim(ctx context.Context, id uint32, i int, mark func(*storage.QueueMessage) bool) (msg storage.QueueMessage, ok bool, err error) {
+	msg, err = w.queue.Update(ctx, id, func(msg *storage.QueueMessage) error {
+		if IsHeld(*msg) || !recipientPending(msg.Recipients[i]) || !mark(msg) {
+			return errNotNow
+		}
+		return nil
+	})
+	if errors.Is(err, errNotNow) || errors.Is(err, storage.ErrNotFound) {
+		return msg, false, nil
 	}
-	if msg.Done == 0 {
-		msg.Done = now.UnixMilli()
-	}
-	return w.queue.Save(ctx, id, msg)
+	return msg, err == nil, err
 }
 
-func (w *Worker) deliverEntry(ctx context.Context, e QueueEntry) error {
-	msg := e.Msg
-	if pendingRecipients(msg) == 0 {
-		return w.finishEntry(ctx, e.ID, msg, time.Now())
-	}
-	if IsHeld(msg) {
+// saveRecipient stores the outcome for recipient i, during a shutdown too. A message with none left pending
+// stays as history, or is deleted when retention is off. A canceled one stays canceled.
+func (w *Worker) saveRecipient(ctx context.Context, id uint32, i int, rcpt storage.QueueRecipient) error {
+	ctx = context.WithoutCancel(ctx)
+	msg, err := w.queue.Update(ctx, id, func(msg *storage.QueueMessage) error {
+		next := rcpt
+		if msg.Recipients[i].NextDue == 0 { // claim set a time: RetryNow came during the attempt
+			next.NextDue = 0
+		}
+		msg.Recipients[i] = next
+		if AllDone(*msg) {
+			msg.Done = time.Now().UnixMilli()
+		}
+		return nil
+	})
+	if errors.Is(err, storage.ErrNotFound) {
 		return nil
 	}
+	if err == nil && AllDone(msg) && w.policy.KeepCompleted <= 0 {
+		return w.queue.Delete(ctx, id)
+	}
+	return err
+}
 
+// deliverEntry tries the recipients that are due. Each outcome is stored before the next recipient, so a
+// stop in between does not send the message again to those who have it.
+func (w *Worker) deliverEntry(ctx context.Context, e QueueEntry) error {
+	msg := e.Msg
 	created := time.Unix(int64(msg.Created), 0)
 	now := time.Now()
 	if w.policy.Expired(created, now) {
@@ -231,9 +306,11 @@ func (w *Worker) deliverEntry(ctx context.Context, e QueueEntry) error {
 	if w.signer != nil && w.hasPendingRemote(ctx, msg) {
 		signer = w.signer
 	}
-	out, err := w.queue.OpenOutbound(ctx, msg, signer, cmp.Or(msg.ReturnPath, msg.SignAs))
-	if err != nil {
-		return err
+	out, openErr := w.queue.OpenOutbound(ctx, msg, signer, cmp.Or(msg.ReturnPath, msg.SignAs))
+	if openErr != nil {
+		// A failed attempt for each recipient: without a retry time the message would be due, and hold a
+		// slot, at every pass.
+		w.log.Warn("queue message cannot be read or signed", "queue_id", e.ID, slog.Any("err", openErr))
 	}
 	// One blob serves every local recipient, stored on the first.
 	var local *StoredBlob
@@ -248,20 +325,38 @@ func (w *Worker) deliverEntry(ctx context.Context, e QueueEntry) error {
 		return *local, nil
 	}
 
-	changed := false
-	for i := range msg.Recipients {
+	for i := range e.Msg.Recipients {
+		// Stored as if the attempt had failed, so a crash during it leaves the retry at its time.
+		var before storage.QueueRecipient
+		msg, ok, err := w.claim(ctx, e.ID, i, func(msg *storage.QueueMessage) bool {
+			before = msg.Recipients[i]
+			RecordAttempt(msg, i, now)
+			ScheduleNextRetry(msg, i, w.policy, now)
+			return w.policy.ReadyForAttempt(before.NextDue, now)
+		})
+		if err != nil {
+			return err
+		}
+		if !ok {
+			continue
+		}
 		rcpt := &msg.Recipients[i]
-		if !recipientPending(*rcpt) {
-			continue
-		}
-		if !w.policy.ReadyForAttempt(rcpt.NextDue, now) {
-			continue
-		}
+		*rcpt = before
 		RecordAttempt(&msg, i, now)
 		dsn := &RelayDSN{Ret: RetMode(msg.Ret), Envid: msg.Envid, Notify: rcpt.Notify, Orcpt: rcpt.Orcpt, SMTPUTF8: msg.SMTPUTF8}
-		reply, isLocal, err := w.deliverTo(ctx, msg.ReturnPath, rcpt.Address, out, storeLocal, dsn)
+		var reply RemoteReply
+		isLocal, err := false, errNotPrepared
+		if openErr == nil {
+			reply, isLocal, err = w.deliverTo(ctx, msg.ReturnPath, rcpt.Address, out, storeLocal, dsn)
+		}
 		if err != nil {
+			if ctx.Err() != nil {
+				return w.saveRecipient(ctx, e.ID, i, before) // our shutdown cut it: not an attempt
+			}
 			w.log.Warn("queue rcpt failed", "queue_id", e.ID, "rcpt", rcpt.Address, slog.Any("err", err))
+			if _, err := w.queue.Get(ctx, e.ID); errors.Is(err, storage.ErrNotFound) {
+				return nil // canceled: nobody is notified
+			}
 			rcpt.LastDiag = err.Error()
 			if deliveryPermanent(err) {
 				MarkPermanentFail(&msg, i)
@@ -270,10 +365,15 @@ func (w *Worker) deliverEntry(ctx context.Context, e QueueEntry) error {
 				ScheduleNextRetry(&msg, i, w.policy, now)
 				if w.maybeSendDelayDSN(ctx, e.ID, msg, i, out, created, now, err) {
 					MarkDelayNotified(&msg, i)
-					changed = true
 				}
 			}
-			changed = true
+			if ctx.Err() != nil {
+				// The notification may not have left: both are repeated after the restart.
+				return w.saveRecipient(ctx, e.ID, i, before)
+			}
+			if err := w.saveRecipient(ctx, e.ID, i, *rcpt); err != nil {
+				return err
+			}
 			continue
 		}
 		if isLocal {
@@ -282,6 +382,9 @@ func (w *Worker) deliverEntry(ctx context.Context, e QueueEntry) error {
 			rcpt.LastDiag = reply.String()
 		}
 		MarkDelivered(&msg, i)
+		if err := w.saveRecipient(ctx, e.ID, i, *rcpt); err != nil {
+			return err
+		}
 		// RFC 3461 5.2: delivered here → "delivered"; passed to a server that took the DSN
 		// parameters → it reports; passed to one without DSN → "relayed" (only for SUCCESS).
 		switch {
@@ -291,35 +394,35 @@ func (w *Worker) deliverEntry(ctx context.Context, e QueueEntry) error {
 		default:
 			w.maybeSendDSN(ctx, e.ID, msg, *rcpt, out, DSNActionRelayed, reply, nil)
 		}
-		changed = true
 	}
-
-	if !changed {
-		return nil
-	}
-	if AllDone(msg) {
-		return w.finishEntry(ctx, e.ID, msg, now)
-	}
-	return w.queue.Save(ctx, e.ID, msg)
+	return nil
 }
 
-// expireEntry notifies return-path for pending recipients and removes the queue entry.
+// expireEntry notifies the return path for each pending recipient and marks it failed.
 func (w *Worker) expireEntry(ctx context.Context, e QueueEntry) error {
-	msg := e.Msg
-	w.log.Info("queue message expired", "id", e.ID, "return_path", msg.ReturnPath)
-	out, _ := w.queue.OpenOutbound(ctx, msg, nil, "")
-	returnPath := strings.TrimSpace(msg.ReturnPath)
-	for i := range msg.Recipients {
-		if !recipientPending(msg.Recipients[i]) {
+	w.log.Info("queue message expired", "id", e.ID, "return_path", e.Msg.ReturnPath)
+	out, _ := w.queue.OpenOutbound(ctx, e.Msg, nil, "")
+	for i := range e.Msg.Recipients {
+		msg, ok, err := w.claim(ctx, e.ID, i, func(msg *storage.QueueMessage) bool {
+			msg.Recipients[i].LastDiag = "delivery time expired"
+			return true
+		})
+		if err != nil {
+			return err
+		}
+		if !ok {
 			continue
 		}
-		msg.Recipients[i].LastDiag = "delivery time expired"
-		if returnPath != "" {
-			w.maybeSendDSN(ctx, e.ID, msg, msg.Recipients[i], out, DSNActionFailed, RemoteReply{}, fmt.Errorf("delivery time expired"))
+		w.maybeSendDSN(ctx, e.ID, msg, msg.Recipients[i], out, DSNActionFailed, RemoteReply{}, errors.New("delivery time expired"))
+		if ctx.Err() != nil {
+			return nil // the notification may not have left
 		}
 		MarkPermanentFail(&msg, i)
+		if err := w.saveRecipient(ctx, e.ID, i, msg.Recipients[i]); err != nil {
+			return err
+		}
 	}
-	return w.finishEntry(ctx, e.ID, msg, time.Now())
+	return nil
 }
 
 func (w *Worker) maybeSendDelayDSN(ctx context.Context, queueID uint32, msg storage.QueueMessage, rcptIdx int, out *Outbound, created, now time.Time, err error) bool {
@@ -422,12 +525,14 @@ func withClass(class byte, status string) string {
 }
 
 func (w *Worker) returnPathLocal(ctx context.Context, returnPath string) bool {
+	ctx = context.WithoutCancel(ctx) // a local mailbox still gets its notification during a shutdown
 	acc, _, err := w.dir.ResolveEmail(ctx, returnPath)
 	return err == nil && acc.Active
 }
 
 func (w *Worker) deliverBounce(ctx context.Context, returnPath string, raw []byte) error {
 	if w.returnPathLocal(ctx, returnPath) {
+		ctx := context.WithoutCancel(ctx)
 		acc, _, err := w.dir.ResolveEmail(ctx, returnPath)
 		if err != nil {
 			return err

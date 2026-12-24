@@ -26,19 +26,17 @@ func TestQueueHoldRetryCancel(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	e, err := q.Get(ctx, id)
-	if err != nil {
-		t.Fatal(err)
-	}
-	e.Msg.Recipients[0].NextDue = time.Now().Add(time.Hour).UnixMilli()
-	if err := q.Save(ctx, id, e.Msg); err != nil {
+	if _, err := q.Update(ctx, id, func(m *storage.QueueMessage) error {
+		m.Recipients[0].NextDue = time.Now().Add(time.Hour).UnixMilli()
+		return nil
+	}); err != nil {
 		t.Fatal(err)
 	}
 
 	if err := q.Hold(ctx, id); err != nil {
 		t.Fatal(err)
 	}
-	e, err = q.Get(ctx, id)
+	e, err := q.Get(ctx, id)
 	if err != nil {
 		t.Fatal(err)
 	}

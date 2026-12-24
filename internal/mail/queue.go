@@ -175,57 +175,48 @@ func IsHeld(msg storage.QueueMessage) bool {
 
 // Hold pauses delivery attempts for the entry until Unhold.
 func (q *Queue) Hold(ctx context.Context, id uint32) error {
-	e, err := q.Get(ctx, id)
-	if err != nil {
-		return err
-	}
-	if IsHeld(e.Msg) {
+	_, err := q.Update(ctx, id, func(msg *storage.QueueMessage) error {
+		msg.Flags |= queueHeld
 		return nil
-	}
-	e.Msg.Flags |= queueHeld
-	return q.Save(ctx, id, e.Msg)
+	})
+	return err
 }
 
 // Unhold resumes delivery for a held entry.
 func (q *Queue) Unhold(ctx context.Context, id uint32) error {
-	e, err := q.Get(ctx, id)
-	if err != nil {
-		return err
-	}
-	if !IsHeld(e.Msg) {
+	_, err := q.Update(ctx, id, func(msg *storage.QueueMessage) error {
+		msg.Flags &^= queueHeld
 		return nil
-	}
-	e.Msg.Flags &^= queueHeld
-	return q.Save(ctx, id, e.Msg)
+	})
+	return err
 }
 
 // RetryNow sets NextDue=0 for pending recipients (optional address filter) and clears hold.
 func (q *Queue) RetryNow(ctx context.Context, id uint32, address string) error {
-	e, err := q.Get(ctx, id)
-	if err != nil {
-		return err
-	}
 	address = strings.ToLower(strings.TrimSpace(address))
-	matched := 0
-	e.Msg.Flags &^= queueHeld
-	for i := range e.Msg.Recipients {
-		rcpt := &e.Msg.Recipients[i]
-		if !recipientPending(*rcpt) {
-			continue
+	_, err := q.Update(ctx, id, func(msg *storage.QueueMessage) error {
+		matched := 0
+		msg.Flags &^= queueHeld
+		for i := range msg.Recipients {
+			rcpt := &msg.Recipients[i]
+			if !recipientPending(*rcpt) {
+				continue
+			}
+			if address != "" && rcpt.Address != address {
+				continue
+			}
+			rcpt.NextDue = 0
+			matched++
 		}
-		if address != "" && rcpt.Address != address {
-			continue
+		if matched == 0 {
+			if address != "" {
+				return fmt.Errorf("mail: no pending recipient %q: %w", address, storage.ErrNotFound)
+			}
+			return fmt.Errorf("mail: no pending recipients: %w", storage.ErrNotFound)
 		}
-		rcpt.NextDue = 0
-		matched++
-	}
-	if matched == 0 {
-		if address != "" {
-			return fmt.Errorf("mail: no pending recipient %q: %w", address, storage.ErrNotFound)
-		}
-		return fmt.Errorf("mail: no pending recipients: %w", storage.ErrNotFound)
-	}
-	return q.Save(ctx, id, e.Msg)
+		return nil
+	})
+	return err
 }
 
 // Cancel removes the queue entry without sending a DSN (admin discard).
@@ -282,18 +273,40 @@ func (q *Queue) list(ctx context.Context, pendingOnly bool) ([]QueueEntry, error
 	return out, err
 }
 
-// Save updates a queue entry.
-func (q *Queue) Save(ctx context.Context, id uint32, msg storage.QueueMessage) error {
-	wire, err := storage.MarshalPersist(nil, 1, msg)
-	if err != nil {
-		return err
-	}
-	batch := storage.NewBatch().WithAccount(queueAccountID)
+// Update changes a stored entry with fn and returns the result. It is the only way to write one: the worker
+// and the admin commands change the same entries, and the write goes through only on the entry as fn saw it
+// (otherwise fn runs again on the new one, so it must have no other effect). ErrNotFound: canceled.
+func (q *Queue) Update(ctx context.Context, id uint32, fn func(*storage.QueueMessage) error) (storage.QueueMessage, error) {
+	key := storage.AppendKey(nil, storage.SubspaceQueue, queueAccountID, id, queueMsgCollection, nil)
 	suffix := storage.BatchSuffix(queueMsgCollection, id, nil)
-	if err := batch.Set(storage.SubspaceQueue, suffix, wire); err != nil {
-		return err
+	for range 64 {
+		old, err := q.store.Get(ctx, key)
+		if err != nil {
+			return storage.QueueMessage{}, err
+		}
+		var msg storage.QueueMessage
+		if err := storage.UnmarshalPersist(old, &msg); err != nil {
+			return storage.QueueMessage{}, err
+		}
+		if err := fn(&msg); err != nil {
+			return storage.QueueMessage{}, err
+		}
+		wire, err := storage.MarshalPersist(nil, 1, msg)
+		if err != nil {
+			return storage.QueueMessage{}, err
+		}
+		batch := storage.NewBatch().WithAccount(queueAccountID)
+		if err := batch.Assert(storage.SubspaceQueue, suffix, old); err != nil {
+			return storage.QueueMessage{}, err
+		}
+		if err := batch.Set(storage.SubspaceQueue, suffix, wire); err != nil {
+			return storage.QueueMessage{}, err
+		}
+		if err := q.store.Commit(ctx, batch); !errors.Is(err, storage.ErrCASConflict) {
+			return msg, err
+		}
 	}
-	return q.store.Commit(ctx, batch)
+	return storage.QueueMessage{}, fmt.Errorf("mail: queue entry %d: too much contention", id)
 }
 
 // Delete removes a queue entry.

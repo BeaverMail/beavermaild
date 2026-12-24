@@ -328,7 +328,7 @@ to deliver. Start with `mode: testing`.
 | POST | `/queue/{id}/retry` | `address=` to retry one recipient (default: all) | `{"status":"ok"}` |
 | POST | `/queue/{id}/hold` | | `{"status":"ok"}` |
 | POST | `/queue/{id}/unhold` | | `{"status":"ok"}` |
-| DELETE | `/queue/{id}` | | `{"status":"ok"}` (cancels delivery) |
+| DELETE | `/queue/{id}` | | `{"status":"ok"}` (cancels delivery; a recipient being sent to at that moment may still get it) |
 
 **QueueEntry**: `id`, `return_path`, `size`, `created` (Unix seconds), `pending`, `held`, `completed_ms?`,
 `recipients:[{address, retry, status, next_due_ms, last_attempt_ms, last_diag?}]`. `*_ms` fields are Unix

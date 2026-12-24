@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/BeaverMail/beavermaild/internal/mail"
+	"github.com/BeaverMail/beavermaild/internal/storage"
 	"github.com/BeaverMail/beavermaild/internal/storage/blob"
 	"github.com/BeaverMail/beavermaild/internal/storage/sqlite"
 )
@@ -33,8 +34,10 @@ func TestQueueListAllAndRecipientStatus(t *testing.T) {
 		t.Fatalf("all %+v", all)
 	}
 
-	mail.MarkDelivered(&all[0].Msg, 0)
-	if err := q.Save(ctx, id, all[0].Msg); err != nil {
+	if _, err := q.Update(ctx, id, func(m *storage.QueueMessage) error {
+		mail.MarkDelivered(m, 0)
+		return nil
+	}); err != nil {
 		t.Fatal(err)
 	}
 
