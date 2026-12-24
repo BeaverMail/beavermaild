@@ -35,17 +35,18 @@ func LookupHosts(ctx context.Context, domain string) ([]string, error) {
 	}
 	records, err := lookupMX(ctx, domain)
 	return mxTargets(domain, records, err, func() error {
-		_, err := net.DefaultResolver.LookupHost(ctx, domain)
+		_, err := dnsname.LookupHost(ctx, domain)
 		return err
 	})
 }
 
 // mxTargets turns an MX answer into delivery targets: no MX record means the domain is its own
 // implicit MX when it has an address (RFC 5321 5.1), "." is a null MX (RFC 7505), and hosts of equal
-// preference are tried in random order (5.1 SHOULD).
+// preference are tried in random order (5.1 SHOULD). An answer with some invalid names comes with both
+// the valid records and an error: the valid ones are used, the mail stayed queued until it expired.
 func mxTargets(domain string, records []*net.MX, err error, lookupAddr func() error) ([]string, error) {
 	var dnsErr *net.DNSError
-	if err != nil && !(errors.As(err, &dnsErr) && dnsErr.IsNotFound) {
+	if err != nil && len(records) == 0 && !(errors.As(err, &dnsErr) && dnsErr.IsNotFound) {
 		return nil, WrapDNS(err)
 	}
 	if len(records) == 0 {
@@ -79,7 +80,7 @@ func DomainFromAddress(addr string) (string, error) {
 }
 
 // lookupMX resolves MX records (a variable so tests can answer without DNS).
-var lookupMX = net.DefaultResolver.LookupMX
+var lookupMX = dnsname.LookupMX
 
 // senderNullMXTimeout bounds the MAIL FROM null MX check: a slow DNS answer lets the mail through.
 const senderNullMXTimeout = 5 * time.Second

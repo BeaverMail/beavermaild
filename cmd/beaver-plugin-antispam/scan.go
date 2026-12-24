@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/BeaverMail/beavermaild/dmarc"
+	"github.com/BeaverMail/beavermaild/internal/dnsname"
 	"github.com/BeaverMail/beavermaild/plugin"
 	"github.com/emersion/go-msgauth/dkim"
 )
@@ -218,7 +219,7 @@ func verifyAuth(raw []byte) *authResults {
 	}
 	// shortcut: Exists is nil, so np is never applied (net cannot tell NXDOMAIN from NODATA);
 	// fine for an offline scan, the live verdict comes from the server.
-	res := dmarc.Evaluate(context.Background(), dmarc.Resolver{LookupTXT: net.DefaultResolver.LookupTXT}, from, "", passDomains)
+	res := dmarc.Evaluate(context.Background(), dmarc.Resolver{LookupTXT: dnsname.LookupTXT}, from, "", passDomains)
 	a.DMARC, a.DMARCPolicy = res.Result, res.Policy
 	return a
 }

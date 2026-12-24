@@ -8,6 +8,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/BeaverMail/beavermaild/internal/dnsname"
 )
 
 const (
@@ -65,7 +67,7 @@ func NewASNLookup(cfg ASNLookupConfig) *ASNLookup {
 		cfg.CacheMaxEntries = defaultASNCacheMax
 	}
 	if cfg.LookupTXT == nil {
-		cfg.LookupTXT = net.DefaultResolver.LookupTXT
+		cfg.LookupTXT = dnsname.LookupTXT
 	}
 	return &ASNLookup{cfg: cfg, cache: make(map[string]asnCacheEntry)}
 }

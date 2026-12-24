@@ -172,8 +172,8 @@ func probeConnect(ctx context.Context, addr string, opts ClientOptions) (steps [
 	if err != nil {
 		host = addr
 	}
-	dialer := net.Dialer{Timeout: probeDialTimeout}
-	raw, err := dialer.DialContext(ctx, opts.dialNetwork(), addr)
+	dialer := net.Dialer{Timeout: probeDialTimeout, Resolver: opts.resolver()}
+	raw, err := dialer.DialContext(ctx, opts.dialNetwork(), opts.dialAddr(addr))
 	if err != nil {
 		steps = append(steps, ProbeStep{Name: "connect", OK: false, Error: err.Error()})
 		return steps, nil, nil, caps, false

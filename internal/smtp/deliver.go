@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"strings"
+	"time"
 
 	"github.com/BeaverMail/beavermaild/internal/dnsname"
 	"github.com/BeaverMail/beavermaild/internal/mail"
@@ -132,6 +133,7 @@ func mxOptionsForPolicy(base ClientOptions, policy *mtasts.Policy, level, domain
 		HeloName:              base.HeloName,
 		RejectPrivate:         base.RejectPrivate,
 		Network:               base.Network,
+		ExactHost:             true,
 		DSN:                   base.DSN, // per-message envelope parameters (RFC 3461 5.2.1, RFC 6531 3.4)
 	}
 	if level != "" {
@@ -164,6 +166,16 @@ func hostOf(addr string) string {
 	}
 }
 
+// Bounds on one delivery attempt. A domain chooses its MX list and how slowly its hosts answer: with
+// 2500 of them, each answering 421 just before the timeout, a few domains held every outbound slot
+// for days.
+// maxMXTries as Postfix's smtp_mx_address_limit; hosts of equal preference are shuffled, so the
+// next attempt tries others. maxMXTime starts no new host, it never cuts a running session.
+const (
+	maxMXTries = 5
+	maxMXTime  = 10 * time.Minute
+)
+
 func deliverMX(ctx context.Context, hosts []string, mailFrom, rcptTo string, msg *mail.Outbound, opts ClientOptions) (mail.RemoteReply, error) {
 	mxOpts := opts
 	if !mxOpts.OpportunisticSTARTTLS && !mxOpts.RequireTLS {
@@ -171,7 +183,12 @@ func deliverMX(ctx context.Context, hosts []string, mailFrom, rcptTo string, msg
 	}
 	var last error
 	allPrivate := true
-	for _, host := range hosts {
+	start := time.Now()
+	for i, host := range hosts {
+		if i > 0 && (i >= maxMXTries || time.Since(start) >= maxMXTime) {
+			allPrivate = false // the hosts not tried may be public
+			break
+		}
 		reply, err := SendMessage(ctx, host, mailFrom, rcptTo, msg, mxOpts)
 		if err == nil {
 			return mail.RemoteReply{Host: hostOf(host), Reply: reply}, nil

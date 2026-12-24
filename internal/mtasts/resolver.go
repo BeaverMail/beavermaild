@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/BeaverMail/beavermaild/internal/dnsname"
 	"github.com/BeaverMail/beavermaild/internal/revocation"
 	"github.com/BeaverMail/beavermaild/internal/security"
 	"github.com/BeaverMail/beavermaild/internal/tlsload"
@@ -67,7 +68,7 @@ func NewResolver() *Resolver {
 	return &Resolver{
 		byDomain: make(map[string]*cacheEntry),
 		failed:   make(map[string]failMark),
-		lookup:   net.DefaultResolver.LookupTXT,
+		lookup:   dnsname.LookupTXT,
 		fetch:    httpsFetcher(false),
 		now:      time.Now,
 	}

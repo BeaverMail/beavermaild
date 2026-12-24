@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+- Security (outbound DNS): MX, address and TXT (DKIM, DMARC, ARC, MTA-STS, ASN, DNSBL) lookups ask for
+  the exact name, never with the `search` suffixes of `/etc/resolv.conf`. Where that domain has a
+  wildcard, mail for a domain without MX, or that does not exist, went to its host. The relay name
+  (`smtp.relay`) still uses the list.
+- Security (outbound queue): one attempt tries at most 5 MX hosts and starts no new one after 10
+  minutes (a domain could list thousands of slow ones), and our own notifications hold at most 8 of the
+  16 outbound slots: anyone could point them at slow servers and stop users' mail.
+- Fix (MX): when an MX host drops the connection or goes silent before any of the message is sent, the
+  next one is tried in the same attempt. Before, the backup was tried only after a refused connection
+  or a `421`, and mail waited for the primary. After the message is sent no other host is tried, so it
+  is never delivered twice. A host that refuses the session in its greeting is skipped too, and a `5xx`
+  there keeps the message queued instead of bouncing it at once (as Postfix does). The log and the
+  notification name the server that dropped the connection, instead of just `EOF`.
+- Fix (MX): one invalid name among the MX records of a domain no longer keeps its mail queued until it
+  expires: the valid ones are used.
 - Security (RFC 8601 5): forged `Authentication-Results` fields are removed also when they write our
   hostname in another form (`"mx\.example.net"`, full width, U-label of an IDN hostname), when they
   bear a hosted domain, a name under it or a domain's mail hostname, and when their version is not 1.

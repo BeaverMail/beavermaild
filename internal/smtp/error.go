@@ -3,6 +3,7 @@ package smtp
 
 import (
 	"errors"
+	"io"
 	"net"
 	"strings"
 
@@ -114,10 +115,28 @@ type tlsFailure struct{ error }
 func (e tlsFailure) Unwrap() error         { return e.error }
 func (tlsFailure) DeliveryPermanent() bool { return false }
 
+// hostFailure: the server refused the session in its greeting, or the connection was lost, or went
+// silent, before any of the message was sent. The MX counts as unreachable (RFC 5321 5.1): the next one
+// is tried, and the failure is temporary even for a 5xx greeting, which judges the session and not the
+// message (Postfix's smtp_skip_4xx_greeting and smtp_skip_5xx_greeting, both on). Once some of the message is sent the server may have taken it
+// without our reading its reply, and another MX would deliver a second copy: the message waits for the
+// next attempt instead, as RFC 5321 4.5.3.2.6 accepts.
+type hostFailure struct{ error }
+
+func (e hostFailure) Unwrap() error         { return e.error }
+func (hostFailure) DeliveryPermanent() bool { return false }
+
+// connectionLost reports an error of the connection itself, not a reply or a decision of ours.
+func connectionLost(err error) bool {
+	var ne net.Error
+	return errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.As(err, &ne)
+}
+
 // shouldTryNextMX reports whether DeliverRemote should attempt the next MX host.
 func shouldTryNextMX(err error) bool {
 	var tf tlsFailure
-	if isDialError(err) || errors.As(err, &tf) {
+	var hf hostFailure
+	if isDialError(err) || errors.As(err, &tf) || errors.As(err, &hf) {
 		return true
 	}
 	var re *ResponseError

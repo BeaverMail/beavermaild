@@ -57,6 +57,7 @@ type Worker struct {
 	mu       sync.Mutex
 	inflight map[uint32]bool
 	perDest  map[string]int
+	dsns     int // our notifications in flight
 	wg       sync.WaitGroup
 }
 
@@ -105,6 +106,9 @@ func (w *Worker) ProcessOnce(ctx context.Context) {
 const (
 	OutboundConcurrency    = 16
 	OutboundPerDestination = 4
+	// OutboundDSN is how many of the slots our own notifications may hold: anyone whose SPF passes
+	// can ask for one to a domain of theirs, and make it as slow as they like.
+	OutboundDSN = OutboundConcurrency / 2
 )
 
 // drain starts a delivery for every pending entry that is not already in flight, within the limits.
@@ -124,8 +128,12 @@ func (w *Worker) drain(ctx context.Context) {
 			break
 		}
 		dest := destination(e.Msg)
-		if w.inflight[e.ID] || w.perDest[dest] >= OutboundPerDestination {
+		dsn := e.Msg.ReturnPath == "" && e.Msg.SignAs == "" // a user's null-sender mail has SignAs
+		if w.inflight[e.ID] || w.perDest[dest] >= OutboundPerDestination || dsn && w.dsns >= OutboundDSN {
 			continue
+		}
+		if dsn {
+			w.dsns++
 		}
 		w.inflight[e.ID] = true
 		w.perDest[dest]++
@@ -135,6 +143,9 @@ func (w *Worker) drain(ctx context.Context) {
 				w.mu.Lock()
 				delete(w.inflight, e.ID)
 				w.perDest[dest]--
+				if dsn {
+					w.dsns--
+				}
 				w.mu.Unlock()
 				w.wg.Done()
 			}()

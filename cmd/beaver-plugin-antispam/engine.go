@@ -17,6 +17,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/BeaverMail/beavermaild/internal/dnsname"
 )
 
 // request is the SMTP daemon filter wire request (docs/plugins-smtp-daemon.md, v2.2).
@@ -114,7 +116,7 @@ func newFilter(cfg Config, lists Lists, grey *greylist) *Filter {
 	if grey == nil {
 		grey = newGreylist()
 	}
-	f := &Filter{cfg: cfg, lists: lists, grey: grey, now: time.Now, resolver: net.DefaultResolver}
+	f := &Filter{cfg: cfg, lists: lists, grey: grey, now: time.Now, resolver: dnsname.Resolver}
 	f.rbl = newRBLClient(cfg)
 	f.redir = newRedirector(cfg, lists.Redirectors)
 	return f

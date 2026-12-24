@@ -147,3 +147,17 @@ func TestBuildEnvelopeSignAs(t *testing.T) {
 		t.Fatalf("unauthenticated SignAs %q", got)
 	}
 }
+
+// Go returns the valid records of an MX answer together with an error for the invalid ones: they are
+// used. Before: the error won, and mail to a domain with one bad MX name never left.
+func TestMXTargetsSkipsInvalidNames(t *testing.T) {
+	t.Parallel()
+	bad := &net.DNSError{Err: "DNS response contained records which contain invalid names", Name: "example.com"}
+	got, err := mxTargets("example.com", []*net.MX{{Host: "mx.example.com.", Pref: 10}}, bad, nil)
+	if err != nil || len(got) != 1 || got[0] != "mx.example.com:25" {
+		t.Fatalf("targets %v, %v", got, err)
+	}
+	if _, err := mxTargets("example.com", nil, bad, nil); err == nil || deliveryPermanent(err) {
+		t.Fatalf("no valid name: %v, want a temporary failure", err)
+	}
+}

@@ -15,10 +15,13 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/BeaverMail/beavermaild/internal/dnsname"
 	"github.com/BeaverMail/beavermaild/internal/mail"
 	"github.com/BeaverMail/beavermaild/internal/mtasts"
 	"github.com/BeaverMail/beavermaild/internal/revocation"
@@ -577,6 +580,165 @@ func TestMXOptionsKeepDSN(t *testing.T) {
 	for _, level := range []string{"", TLSVerify, TLSSecure} {
 		if got := mxOptionsForPolicy(ClientOptions{DSN: d}, nil, level, "example.com").DSN; got != d {
 			t.Errorf("level %q: DSN dropped", level)
+		}
+	}
+}
+
+// One attempt tries at most maxMXTries hosts, however many MX records the domain publishes. Hosts left
+// untried may be public, so an all-private start is then no permanent failure.
+func TestDeliverMXBoundsHosts(t *testing.T) {
+	t.Parallel()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	var tried atomic.Int32
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			tried.Add(1)
+			_, _ = c.Write([]byte("421 busy\r\n")) // what sends the client to the next MX
+			_ = c.Close()
+		}
+	}()
+	hosts := slices.Repeat([]string{ln.Addr().String()}, 50)
+	msg := mail.OutboundBytes([]byte("hi\r\n"))
+	if _, err := deliverMX(context.Background(), hosts, "a@b.c", "x@y.z", msg, ClientOptions{}); err == nil || deliveryPermanent(err) {
+		t.Fatalf("err %v, want a temporary failure", err)
+	}
+	if n := tried.Load(); n != maxMXTries {
+		t.Fatalf("%d hosts tried, want %d", n, maxMXTries)
+	}
+	if _, err := deliverMX(context.Background(), hosts, "a@b.c", "x@y.z", msg, ClientOptions{RejectPrivate: true}); err == nil || deliveryPermanent(err) {
+		t.Fatalf("private hosts first, others untried: %v, want a temporary failure", err)
+	}
+}
+
+// An MX host is dialled as a full name, a relay as the operator wrote it.
+func TestDialAddr(t *testing.T) {
+	t.Parallel()
+	mx := mxOptionsForPolicy(ClientOptions{}, nil, "", "example.org")
+	for _, c := range []struct {
+		opts     ClientOptions
+		in, want string
+	}{
+		{mx, "mx.example.org:25", "mx.example.org.:25"},
+		{mx, "192.0.2.1:25", "192.0.2.1:25"},
+		{mx, "[2001:db8::1]:25", "[2001:db8::1]:25"},
+		{ClientOptions{}, "mailhub:25", "mailhub:25"},
+	} {
+		if got := c.opts.dialAddr(c.in); got != c.want {
+			t.Errorf("dialAddr(%q) = %q, want %q", c.in, got, c.want)
+		}
+		if exact := c.opts.resolver() == dnsname.Resolver; exact != c.opts.ExactHost {
+			t.Errorf("%q: Go resolver %v", c.in, exact) // the C one misses absolute names in /etc/hosts
+		}
+	}
+}
+
+// A primary MX that drops the connection before the message is sent is unreachable: the next one
+// delivers. Before: the backup was never tried. Once the message is sent the primary may have taken it,
+// so no other MX gets a second copy.
+func TestDeliverMXLostConnection(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, ehlo, dropAt string
+		next               bool
+	}{
+		{"before the greeting", "", "", true},
+		{"at EHLO", "", "EHLO", true},
+		{"at MAIL", "250 ok", "MAIL", true},
+		{"at RCPT", "250 ok", "RCPT", true},
+		{"at DATA", "250 ok", "DATA", true},
+		{"pipelined, at MAIL", "250-primary\r\n250 PIPELINING", "MAIL", true},
+		{"after the message", "250 ok", ".", false},
+		{"pipelined, after the message", "250-primary\r\n250 PIPELINING", ".", false},
+		{"at BDAT", "250-primary\r\n250 CHUNKING", "BDAT", false},
+		// The chunk goes out with MAIL: the server may have taken it before the connection broke.
+		{"pipelined BDAT, at MAIL", "250-primary\r\n250-PIPELINING\r\n250 CHUNKING", "MAIL", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ln, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = ln.Close() })
+			go func() {
+				c, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				defer c.Close()
+				if tc.dropAt == "" {
+					return
+				}
+				r := bufio.NewReader(c)
+				say := func(s string) { _, _ = c.Write([]byte(s + "\r\n")) }
+				say("220 primary")
+				for inBody := false; ; {
+					line, err := r.ReadString('\n')
+					if err != nil || strings.HasPrefix(line, tc.dropAt) {
+						return
+					}
+					switch {
+					case inBody:
+					case strings.HasPrefix(line, "EHLO"):
+						say(tc.ehlo)
+					case strings.HasPrefix(line, "DATA"):
+						inBody = true
+						say("354 go")
+					default:
+						say("250 ok")
+					}
+				}
+			}()
+			backup := startMockMX(t, mxScript{})
+			t.Cleanup(backup.close)
+			_, err = deliverMX(context.Background(), []string{ln.Addr().String(), backup.addr}, "a@b.c", "x@y.z", mail.OutboundBytes([]byte("hi\r\n")), ClientOptions{})
+			if err != nil && !strings.HasPrefix(err.Error(), "smtp: [127.0.0.1]: connection lost while sending the message: ") {
+				t.Errorf("error text %q", err)
+			}
+			if (err == nil) != tc.next || backup.accepted() != tc.next || deliveryPermanent(err) {
+				t.Fatalf("err %v, backup used %v, want %v", err, backup.accepted(), tc.next)
+			}
+		})
+	}
+}
+
+// A server that refuses the session in its greeting is skipped, 5xx included, and when all do the
+// message stays queued. Before: a 4xx waited for the next attempt, a 5xx bounced the message at once.
+func TestDeliverMXRefusingGreeting(t *testing.T) {
+	t.Parallel()
+	for _, greeting := range []string{"450 4.3.2 busy", "554 5.7.1 go away"} {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = ln.Close() })
+		go func() {
+			for {
+				c, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				_, _ = c.Write([]byte(greeting + "\r\n"))
+				_ = c.Close()
+			}
+		}()
+		backup := startMockMX(t, mxScript{})
+		t.Cleanup(backup.close)
+		msg := mail.OutboundBytes([]byte("hi\r\n"))
+		if _, err := deliverMX(context.Background(), []string{ln.Addr().String(), backup.addr}, "a@b.c", "x@y.z", msg, ClientOptions{}); err != nil || !backup.accepted() {
+			t.Errorf("%s: %v, want delivery by the backup", greeting, err)
+		}
+		_, err = deliverMX(context.Background(), []string{ln.Addr().String()}, "a@b.c", "x@y.z", msg, ClientOptions{})
+		if err == nil || deliveryPermanent(err) || err.Error() != "smtp: [127.0.0.1]: "+greeting {
+			t.Errorf("%s from the only MX: %v, want a temporary failure naming it", greeting, err)
 		}
 	}
 }

@@ -14,6 +14,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/BeaverMail/beavermaild/internal/dnsname"
 )
 
 // Return codes from rspamd conf/modules.d/rbl.conf.
@@ -54,7 +56,7 @@ type rblClient struct {
 }
 
 func newRBLClient(cfg Config) *rblClient {
-	c := &rblClient{zenZone: "zen.spamhaus.org", dblZone: "dbl.spamhaus.org", resolver: net.DefaultResolver,
+	c := &rblClient{zenZone: "zen.spamhaus.org", dblZone: "dbl.spamhaus.org", resolver: dnsname.Resolver,
 		timeout: time.Duration(cfg.RBL.TimeoutMs) * time.Millisecond, maxLookups: cfg.RBL.MaxLookups,
 		ttl: time.Duration(cfg.RBL.CacheSecond) * time.Second, cache: map[string]cacheEntry{}}
 	if k := cfg.RBL.DQSKey; k != "" {
@@ -66,7 +68,9 @@ func newRBLClient(cfg Config) *rblClient {
 			return d.DialContext(ctx, network, addr)
 		}}
 	}
-	c.lookup = c.resolver.LookupHost
+	c.lookup = func(ctx context.Context, name string) ([]string, error) {
+		return c.resolver.LookupHost(ctx, dnsname.Absolute(name))
+	}
 	return c
 }
 

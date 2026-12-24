@@ -135,7 +135,7 @@ func (v *Verifier) arcLookupTXT() arc.LookupTXT {
 		if v.cfg.LookupTXT != nil {
 			return v.cfg.LookupTXT(reqCtx, name)
 		}
-		return net.DefaultResolver.LookupTXT(reqCtx, name)
+		return dnsname.LookupTXT(reqCtx, name)
 	}
 }
 
@@ -294,7 +294,7 @@ func (v *Verifier) lookupTXT(ctx context.Context) func(string) ([]string, error)
 			if v.cfg.LookupTXT != nil {
 				txts, err = v.cfg.LookupTXT(ctx, name)
 			} else {
-				txts, err = net.DefaultResolver.LookupTXT(ctx, name)
+				txts, err = dnsname.LookupTXT(ctx, name)
 			}
 		}
 		// Our timeout is a transient DNS failure (RFC 6376 6.1.2: TEMPFAIL); unwrapped, the library

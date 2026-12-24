@@ -2,6 +2,7 @@ package mail_test
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -25,7 +26,7 @@ type stallRemote struct {
 }
 
 func (r *stallRemote) DeliverRemote(ctx context.Context, _, rcptTo string, _ *mail.Outbound, _ *mail.RelayDSN) (mail.RemoteReply, error) {
-	if strings.HasSuffix(rcptTo, "@tarpit.example") {
+	if strings.HasSuffix(rcptTo, "tarpit.example") {
 		r.mu.Lock()
 		r.stalled++
 		r.peak = max(r.peak, r.stalled)
@@ -168,5 +169,47 @@ func TestWorkerPerDestinationCapAndNonBlockingPasses(t *testing.T) {
 	remote.mu.Unlock()
 	if peak != mail.OutboundPerDestination {
 		t.Fatalf("tarpit deliveries in flight at once: %d, want %d", peak, mail.OutboundPerDestination)
+	}
+}
+
+// Our own notifications go where a stranger wants (NOTIFY=SUCCESS with an SPF pass), as slowly as they
+// like: they hold at most OutboundDSN slots, so users' mail still goes out, null-sender mail included.
+func TestWorkerNotificationsLeaveSlots(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithCancel(context.Background())
+	store, err := sqlite.Open(ctx, "file:"+t.TempDir()+"/store.sqlite")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	blobs := blob.NewFS(t.TempDir() + "/blobs")
+	q := mail.NewQueue(store, blobs)
+	enqueue := func(signAs, rcpt string) {
+		t.Helper()
+		env := mail.EnvelopeDSN{SignAs: signAs, Recipients: []mail.RcptDSN{{Address: rcpt, Notify: mail.NotifyNever}}}
+		if _, err := q.EnqueueDSN(ctx, env, []byte("Subject: s\r\n\r\nx\r\n")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := range 2 * mail.OutboundConcurrency {
+		enqueue("", fmt.Sprintf("x@d%d.tarpit.example", i))
+	}
+	remote := &stallRemote{release: make(chan struct{})}
+	w := mail.NewWorker(log.New("error"), q, mail.NewInbox(store, blobs), directory.NewLocal(store), remote, nil, mail.TestQueuePolicy())
+	stopped := make(chan struct{})
+	go func() { w.Run(ctx); close(stopped) }()
+	defer func() { close(remote.release); cancel(); <-stopped }()
+
+	time.Sleep(200 * time.Millisecond) // several passes
+	if _, err := q.Enqueue(ctx, "a@example.net", []string{"bob@fast.example"}, []byte("Subject: f\r\n\r\nfast\r\n")); err != nil {
+		t.Fatal(err)
+	}
+	enqueue("a@example.net", "bob@fast.example")
+	waitDelivered(t, remote, 2)
+	remote.mu.Lock()
+	peak := remote.peak
+	remote.mu.Unlock()
+	if peak != mail.OutboundDSN {
+		t.Fatalf("notifications in flight at once: %d, want %d", peak, mail.OutboundDSN)
 	}
 }

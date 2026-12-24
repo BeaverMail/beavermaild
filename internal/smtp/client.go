@@ -64,6 +64,9 @@ type ClientOptions struct {
 	// RejectPrivate refuses to connect to loopback, private, link-local or unspecified addresses (MX
 	// delivery: a remote domain must not make us talk to our own network).
 	RejectPrivate bool
+	// ExactHost looks the server name up as it is, without the search list of resolv.conf: an MX host is
+	// a full name from the DNS, a relay may be a short one from the operator (see dnsname.Absolute).
+	ExactHost bool
 	// Network is the dial network: "tcp4" or "tcp6" keep the connection on one IP family; empty = "tcp".
 	Network string
 	// DSN carries the recipient's DSN parameters (RFC 3461 5.2.1); the client sets DSN.Passed when
@@ -106,6 +109,22 @@ func (o ClientOptions) dialNetwork() string {
 		return "tcp"
 	}
 	return o.Network
+}
+
+func (o ClientOptions) dialAddr(addr string) string {
+	host, port, err := net.SplitHostPort(addr)
+	if !o.ExactHost || err != nil {
+		return addr
+	}
+	return net.JoinHostPort(dnsname.Absolute(host), port)
+}
+
+// resolver goes with dialAddr: nil is the system one.
+func (o ClientOptions) resolver() *net.Resolver {
+	if o.ExactHost {
+		return dnsname.Resolver
+	}
+	return nil
 }
 
 // errPrivateAddr: the target resolved to an address of our own network (see ClientOptions.RejectPrivate).
@@ -156,18 +175,27 @@ func SendMessage(ctx context.Context, addr, mailFrom, rcptTo string, msg *mail.O
 	mustUTF8 := addressNeedsUTF8(mailFrom) || addressNeedsUTF8(rcptTo) || headersUTF8 && opts.DSN != nil && opts.DSN.SMTPUTF8
 
 	host := hostOf(addr)
+	bodySent := false // some of the message may have reached the server
 	defer func() {
+		// Alone, the error is "EOF": say which server, and whether it may have the message.
+		switch {
+		case isDialError(err) || !connectionLost(err):
+		case bodySent:
+			err = fmt.Errorf("smtp: %s: connection lost while sending the message: %w", host, err)
+		default:
+			err = hostFailure{fmt.Errorf("smtp: %s: connection lost before the message was sent: %w", host, err)}
+		}
 		var re *ResponseError
 		if errors.As(err, &re) {
 			re.Host = host
 		}
 	}()
 
-	dialer := net.Dialer{Timeout: clientDialTimeout}
+	dialer := net.Dialer{Timeout: clientDialTimeout, Resolver: opts.resolver()}
 	if opts.RejectPrivate {
 		dialer.Control = security.RejectInternalDial
 	}
-	raw, err := dialer.DialContext(ctx, opts.dialNetwork(), addr)
+	raw, err := dialer.DialContext(ctx, opts.dialNetwork(), opts.dialAddr(addr))
 	if err != nil {
 		return "", fmt.Errorf("smtp client dial: %w", err)
 	}
@@ -179,6 +207,10 @@ func SendMessage(ctx context.Context, addr, mailFrom, rcptTo string, msg *mail.O
 
 	r := bufio.NewReader(conn)
 	if err := expectCode(r, 220); err != nil {
+		var re *ResponseError
+		if errors.As(err, &re) {
+			err = hostFailure{err}
+		}
 		return "", err
 	}
 	helo := opts.HeloName
@@ -256,9 +288,9 @@ func SendMessage(ctx context.Context, addr, mailFrom, rcptTo string, msg *mail.O
 	}
 
 	if caps.Pipelining {
-		return sendPipelined(conn, r, mailLine, rcptLine, msg, caps)
+		return sendPipelined(conn, r, mailLine, rcptLine, msg, caps, &bodySent)
 	}
-	return sendSequential(conn, r, mailLine, rcptLine, msg, caps)
+	return sendSequential(conn, r, mailLine, rcptLine, msg, caps, &bodySent)
 }
 
 func wantSTARTTLS(opts ClientOptions) bool {
@@ -285,17 +317,17 @@ func mailFromLine(mailFrom string, size int64, caps clientCaps, authenticated bo
 	return mailLine
 }
 
-func sendSequential(conn net.Conn, r *bufio.Reader, mailLine, rcptLine string, msg *mail.Outbound, caps clientCaps) (string, error) {
+func sendSequential(conn net.Conn, r *bufio.Reader, mailLine, rcptLine string, msg *mail.Outbound, caps clientCaps, bodySent *bool) (string, error) {
 	if err := cmd(conn, r, mailLine, 250); err != nil {
 		return "", err
 	}
 	if err := cmd(conn, r, rcptLine, 250); err != nil {
 		return "", err
 	}
-	return sendBody(conn, r, msg, caps)
+	return sendBody(conn, r, msg, caps, bodySent)
 }
 
-func sendPipelined(conn net.Conn, r *bufio.Reader, mailLine, rcptLine string, msg *mail.Outbound, caps clientCaps) (string, error) {
+func sendPipelined(conn net.Conn, r *bufio.Reader, mailLine, rcptLine string, msg *mail.Outbound, caps clientCaps, bodySent *bool) (string, error) {
 	useBDAT := caps.Chunking && msg.Size > 0
 	if err := writeLine(conn, mailLine); err != nil {
 		return "", err
@@ -304,6 +336,7 @@ func sendPipelined(conn net.Conn, r *bufio.Reader, mailLine, rcptLine string, ms
 		return "", err
 	}
 	if useBDAT {
+		*bodySent = true
 		if err := writeBDATChunk(conn, msg); err != nil {
 			return "", err
 		}
@@ -324,14 +357,16 @@ func sendPipelined(conn net.Conn, r *bufio.Reader, mailLine, rcptLine string, ms
 	if err := tagReply(expectCode(r, 354), "DATA"); err != nil {
 		return "", err
 	}
+	*bodySent = true
 	if err := writeDATABody(conn, msg); err != nil {
 		return "", err
 	}
 	return finishMessage(conn, r, "DATA")
 }
 
-func sendBody(conn net.Conn, r *bufio.Reader, msg *mail.Outbound, caps clientCaps) (string, error) {
+func sendBody(conn net.Conn, r *bufio.Reader, msg *mail.Outbound, caps clientCaps, bodySent *bool) (string, error) {
 	if caps.Chunking && msg.Size > 0 {
+		*bodySent = true
 		if err := writeBDATChunk(conn, msg); err != nil {
 			return "", err
 		}
@@ -340,6 +375,7 @@ func sendBody(conn net.Conn, r *bufio.Reader, msg *mail.Outbound, caps clientCap
 	if err := cmd(conn, r, "DATA", 354); err != nil {
 		return "", err
 	}
+	*bodySent = true
 	if err := writeDATABody(conn, msg); err != nil {
 		return "", err
 	}

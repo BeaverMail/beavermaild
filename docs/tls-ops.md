@@ -163,7 +163,11 @@ STARTTLS and QUIT until they upgrade. Everyone else is unaffected.
 
 ### Direct MX
 
-1. Connect plain to MX.
+1. Connect plain to MX. One attempt tries at most 5 of the domain's MX hosts (lowest preference first,
+   equal ones in random order), and starts no new one after 10 minutes. The next host is tried when one
+   is unreachable, refuses the session in its greeting (`4xx` or `5xx`), answers `421`, or drops or stalls
+   the connection before any of the message is sent. When all of them do, the message stays queued. MX and policy lookups never use
+   the `search` list of `/etc/resolv.conf`; the relay name does, so it may be a short one.
 2. If EHLO offers `STARTTLS`, upgrade (TLS 1.2 or later: TLS 1.0/1.1 must not be used, RFC 8996; an
    MX offering nothing newer is skipped like an unreachable one).
 3. The certificate is **not** verified: any MX that can encrypt gets the mail encrypted (RFC 7435

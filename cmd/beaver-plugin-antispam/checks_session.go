@@ -13,6 +13,8 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+
+	"github.com/BeaverMail/beavermaild/internal/dnsname"
 )
 
 // checkAuth maps the host SPF/DKIM/DMARC/ARC results to rspamd's policy symbols.
@@ -432,7 +434,7 @@ func (f *Filter) checkHost(ctx context.Context, host, suffix, eqIP string, r *re
 		r.add("HFILTER_"+suffix+"_NOT_FQDN", 1, host)
 		return
 	}
-	addrs, err := f.resolver.LookupIPAddr(ctx, host)
+	addrs, err := f.resolver.LookupIPAddr(ctx, dnsname.Absolute(host))
 	if err != nil && !isNotFound(err) {
 		return // resolver failure: no verdict
 	}
@@ -448,7 +450,7 @@ func (f *Filter) checkHost(ctx context.Context, host, suffix, eqIP string, r *re
 	if len(addrs) > 0 {
 		return
 	}
-	mxs, err := f.resolver.LookupMX(ctx, host)
+	mxs, err := f.resolver.LookupMX(ctx, dnsname.Absolute(host))
 	if err != nil && !isNotFound(err) {
 		return
 	}

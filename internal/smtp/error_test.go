@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"os"
 	"testing"
 )
 
@@ -36,6 +37,14 @@ func TestShouldTryNextMX(t *testing.T) {
 	dialErr := fmt.Errorf("smtp client dial: %w", &net.OpError{Op: "dial", Err: errors.New("refused")})
 	if !shouldTryNextMX(dialErr) {
 		t.Fatal("dial should try next mx")
+	}
+	// A silent MX: the read times out (5 minutes, so not waited for here).
+	silent := &net.OpError{Op: "read", Err: os.ErrDeadlineExceeded}
+	if !connectionLost(silent) || !shouldTryNextMX(hostFailure{silent}) || shouldTryNextMX(silent) {
+		t.Fatal("a timeout before the message should try next mx, after it should not")
+	}
+	if connectionLost(&ResponseError{Code: 451}) || connectionLost(&DeliveryError{Err: errors.New("x")}) || connectionLost(nil) {
+		t.Fatal("a reply or a refusal of ours is no lost connection")
 	}
 	if shouldTryNextMX(&ResponseError{Code: 550, Line: "550 user unknown"}) {
 		t.Fatal("550 should not try next mx")
