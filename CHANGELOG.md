@@ -5,7 +5,8 @@
 - Security (DKIM): `go-msgauth` 0.7.2 refuses RSA keys over 8192 bits, which cost the CPU of the server that
   verifies them and which any sender can publish, and no longer leaks memory when a message cannot be read.
 - Dependencies updated: `golang.org/x/net` 0.65 (GO-2026-7051; long names were already refused before the
-  affected code), `x/crypto`, `x/text`, `miekg/dns`, `lz4` and `sqlite`, with the `libc` version it asks for.
+  affected code), `x/crypto`, `x/text`, `miekg/dns`, `lz4` and `sqlite`, with the `libc` version it asks for;
+  the web panel's build tools and Svelte, with their security fixes.
 
 ## 0.6.1
 
