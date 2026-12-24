@@ -68,9 +68,12 @@ Inbound mail gets an `Authentication-Results: <smtp.hostname>; ...` field above 
 the SPF, DKIM, DMARC and ARC results. Reported domains are checked before they are written (a domain
 name, or an IP literal in quotes; anything else is left out), SPF reports the envelope domain only,
 ARC only `none`/`pass`/`fail` (any error, DNS included, is `fail`: RFC 8617 5.2.1) with the client
-address as `smtp.remote-ip`. Any `Authentication-Results` field that already claims our hostname is
-removed from every accepted message, submission included, even with mail-auth off: downstream filters
-and mail clients can trust the field bearing our name.
+address as `smtp.remote-ip`. `Authentication-Results` fields that already claim to be ours are removed
+from every accepted message, submission included, even with mail-auth off, before a filter plugin reads
+it: those with our hostname in any form (IDN, quoted), with a hosted domain or a name under it, or with
+a domain's mail hostname. So are fields of a version other than 1. Filters and mail clients can trust
+the field bearing our name. A gateway of your own in front of this server that reports its results
+under a hosted domain loses them: give it a name outside the hosted domains.
 
 ## Null MX (RFC 7505)
 

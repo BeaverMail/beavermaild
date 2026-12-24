@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Security (RFC 8601 5): forged `Authentication-Results` fields are removed also when they write our
+  hostname in another form (`"mx\.example.net"`, full width, U-label of an IDN hostname), when they
+  bear a hosted domain, a name under it or a domain's mail hostname, and when their version is not 1.
+  Filter plugins get the message without them (they were removed after the filter). **Note**: a gateway
+  in front of this server that reports under a hosted domain needs a name outside it.
 - Security (outbound, SSRF): MX delivery, MTA-STS and CRL fetches also refuse special-purpose networks
   (`192.0.0.0/24`, where a cloud metadata service sits, `0.0.0.0/8`, `198.18.0.0/15`, `240.0.0.0/4`,
   `::/96`, `fec0::/10`) and NAT64 or 6to4 addresses carrying an internal IPv4 one.

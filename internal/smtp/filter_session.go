@@ -4,6 +4,7 @@ package smtp
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -14,8 +15,12 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
+	"github.com/BeaverMail/beavermaild/internal/directory"
+	"github.com/BeaverMail/beavermaild/internal/dnsname"
 	"github.com/BeaverMail/beavermaild/internal/mailauth"
+	"github.com/BeaverMail/beavermaild/internal/storage"
 )
 
 func (s *session) nextFilterID() string {
@@ -100,8 +105,9 @@ func (s *session) runFilter(ctx context.Context, phase string, to []string, body
 }
 
 // filterEom runs authentication and the plugin filter on the message: header (as it stands before
-// the fields added after the filter) and the spooled body.
-func (s *session) filterEom(ctx context.Context, header []byte) (FilterOutcome, error) {
+// the fields added after the filter) and the spooled body. The filter gets it after strip, the
+// authentication before: a DKIM signature may cover a field strip removes.
+func (s *session) filterEom(ctx context.Context, header []byte, strip func([]byte) []byte) (FilterOutcome, error) {
 	runFilter := s.filter != nil && !s.skipAntiSpam(ctx, FilterPhaseEom, s.rcptAddresses())
 	// Inbound mail is always verified, filter or not, so Authentication-Results can be added.
 	runAuth := s.authApplies()
@@ -120,16 +126,20 @@ func (s *session) filterEom(ctx context.Context, header []byte) (FilterOutcome, 
 	id := s.currentFilterID()
 	path := filepath.Join(s.filterTmpDir, "smtp-filter-"+id+".eml")
 	defer os.Remove(path)
-	if err := s.writeMessage(path, header); err != nil {
-		return FilterOutcome{}, err
-	}
-
 	if runAuth {
+		if err := s.writeMessage(path, header); err != nil {
+			return FilterOutcome{}, err
+		}
 		s.authState = s.mailAuth.FinishEom(ctx, path, s.mailFrom, s.heloDomain, s.authState)
 		s.authDone = true
 	}
 	if !runFilter {
 		return FilterOutcome{Action: FilterActionAccept}, nil
+	}
+	if clean := strip(header); !runAuth || len(clean) != len(header) {
+		if err := s.writeMessage(path, clean); err != nil {
+			return FilterOutcome{}, err
+		}
 	}
 
 	req := s.buildFilterRequest(FilterPhaseEom, s.rcptAddresses(), path)
@@ -284,7 +294,8 @@ func (s *session) deliverAfterFilter(ctx context.Context) error {
 			return nil
 		}
 	}
-	out, err := s.filterEom(ctx, header)
+	strip := s.authResultsStripper(ctx)
+	out, err := s.filterEom(ctx, header, strip)
 	if err != nil {
 		s.log.Warn("smtp filter error", slog.Any("err", err))
 		if err := s.writef(replyFilterTempfail); err != nil {
@@ -309,25 +320,103 @@ func (s *session) deliverAfterFilter(ctx context.Context) error {
 	}
 	// RFC 5321 §4.4: every SMTP server that accepts a message records its hop on top.
 	header = prependHeader(header, "Received", s.receivedField(time.Now()))
-	// RFC 8601 §5: fields claiming our authserv-id did not come from us, on every path (submission,
+	// RFC 8601 §5: fields claiming to be ours did not come from us, on every path (submission,
 	// mail-auth off included); §4: ours goes above our Received.
-	header = stripAuthResults(header, s.hostname)
+	header = strip(header)
 	if s.authDone && !s.submission {
 		header = prependHeader(header, "Authentication-Results", mailauth.AuthResults(s.hostname, s.mailFrom, s.heloDomain, s.clientIP(), s.authState))
 	}
 	return s.finishDelivery(ctx, header)
 }
 
-// stripAuthResults drops "Authentication-Results: <authservID>[ version];..." fields (RFC 8601 §5:
-// a sender could forge them). The authserv-id is compared after removing comments and quotes, which
-// the grammar allows around it ([CFWS] authserv-id, a MIME value).
-func stripAuthResults(raw []byte, authservID string) []byte {
+// maxAuthservLookups bounds the directory lookups one message's Authentication-Results fields cost.
+// A real message has a few such fields, of a few labels each.
+const maxAuthservLookups = 200
+
+// authResultsStripper returns the function that drops the Authentication-Results fields no one
+// outside may send (RFC 8601 §5 MUST): those with an authserv-id of ours. Ours are smtp.hostname and,
+// as the names a user knows this server by, every hosted domain, what is under it, and the mail
+// hostname of a domain. Each id is looked up once per message; past maxAuthservLookups, or when a
+// lookup fails, an id counts as ours: losing a foreign result is better than keeping a forged one.
+func (s *session) authResultsStripper(ctx context.Context) func(raw []byte) []byte {
+	own := normalAuthservID(s.hostname)
+	known := map[string]bool{}
+	lookups := 0
+	hosted := func(find func(context.Context, string) (storage.Domain, error), name string) bool {
+		if lookups++; lookups > maxAuthservLookups {
+			return true
+		}
+		_, err := find(ctx, name)
+		return !errors.Is(err, directory.ErrNotFound)
+	}
+	ours := func(id string) bool {
+		if id == own {
+			return true
+		}
+		if len(id) > 253 {
+			return false // no DNS name, so none of ours: looking up each suffix of 1 MB took 1.8 s
+		}
+		res, ok := known[id]
+		if ok {
+			return res
+		}
+		res = hosted(s.dir.LookupDomainByMailHost, id)
+		for name := id; !res && name != ""; _, name, _ = strings.Cut(name, ".") {
+			res = hosted(s.dir.LookupDomain, name)
+		}
+		known[id] = res
+		return res
+	}
+	return func(raw []byte) []byte { return stripAuthResults(raw, ours) }
+}
+
+// stripAuthResults drops the Authentication-Results fields whose authserv-id is ours, and those of a
+// version other than 1, which no check here understands (RFC 8601 §5).
+func stripAuthResults(raw []byte, ours func(id string) bool) []byte {
 	return stripHeaderFields(raw, "Authentication-Results", func(val string) bool {
-		id, _, _ := strings.Cut(stripComments(val), ";")
-		fields := strings.Fields(id)
-		// A trailing dot names the same host (absolute form): "mx.example.net." is ours too.
-		return len(fields) > 0 && strings.EqualFold(strings.TrimSuffix(strings.Trim(fields[0], `"`), "."), strings.TrimSuffix(authservID, "."))
+		id, version := parseAuthservID(val)
+		return id != "" && ours(id) || version != "" && version != "1"
 	})
+}
+
+// parseAuthservID reads "[CFWS] authserv-id [CFWS authres-version] ..." (RFC 8601 2.2). The id is a
+// MIME value, a token or a quoted string with escapes: "mx\.example.net" is mx.example.net. Many
+// servers write no id at all, only results: a second word that is no number is not a version.
+func parseAuthservID(val string) (id, version string) {
+	val = strings.TrimSpace(stripComments(val))
+	if rest, ok := strings.CutPrefix(val, `"`); ok {
+		var b strings.Builder
+		i := 0
+		for ; i < len(rest) && rest[i] != '"'; i++ {
+			if rest[i] == '\\' && i+1 < len(rest) {
+				i++
+			}
+			b.WriteByte(rest[i])
+		}
+		if i < len(rest) {
+			id, val = b.String(), rest[i+1:]
+		} else {
+			id, val, _ = strings.Cut(rest, ";") // never closed: a lenient reader still sees the name
+			val = ""
+		}
+	} else {
+		end := strings.IndexFunc(val, func(r rune) bool { return r == ';' || unicode.IsSpace(r) })
+		if end < 0 {
+			end = len(val)
+		}
+		id, val = val[:end], val[end:]
+	}
+	head, _, _ := strings.Cut(val, ";")
+	if f := strings.Fields(head); len(f) > 0 && strings.Trim(f[0], "0123456789") == "" {
+		version = f[0]
+	}
+	return normalAuthservID(id), version
+}
+
+// normalAuthservID is the form ids are compared in: A-labels (RFC 8601 §5 compares after conversion),
+// lowercase, without the trailing dot of the absolute form.
+func normalAuthservID(id string) string {
+	return strings.TrimSuffix(dnsname.ToASCII(id), ".")
 }
 
 // stripComments removes RFC 5322 comments (nested, with quoted-pairs) outside quoted strings.
