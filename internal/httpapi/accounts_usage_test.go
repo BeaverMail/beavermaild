@@ -3,6 +3,7 @@ package httpapi_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -145,7 +146,7 @@ func TestPatchAccountQuotaLimits(t *testing.T) {
 	if _, err := inbox.Deliver(ctx, bob.ID, []byte("Subject: a\r\n\r\nshort\r\n")); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := inbox.Deliver(ctx, bob.ID, []byte("Subject: b\r\n\r\nthis body pushes the mailbox over forty bytes\r\n")); err != mail.ErrOverQuota {
+	if _, err := inbox.Deliver(ctx, bob.ID, []byte("Subject: b\r\n\r\nthis body pushes the mailbox over forty bytes\r\n")); !errors.Is(err, mail.ErrOverQuota) {
 		t.Fatalf("deliver over limit err=%v", err)
 	}
 }

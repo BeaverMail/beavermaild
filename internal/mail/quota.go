@@ -12,6 +12,9 @@ import (
 // ErrOverQuota is returned when a message would exceed account storage limits.
 var ErrOverQuota = errors.New("mail: over quota")
 
+// ErrLargerThanQuota is the ErrOverQuota of a message that would not fit even an empty mailbox.
+var ErrLargerThanQuota = fmt.Errorf("%w: message larger than the whole quota", ErrOverQuota)
+
 // QuotaDefaults applies to every account without a limit of its own.
 type QuotaDefaults struct {
 	StorageBytes uint64
@@ -171,17 +174,115 @@ func (ib *Inbox) quotaLimits(ctx context.Context, accountID uint32, rec quotaRec
 	return d.StorageBytes, d.Messages
 }
 
-func (ib *Inbox) checkQuota(ctx context.Context, accountID uint32, addBytes uint64, addMessages uint32) error {
+// QuotaPlan checks that one message fits every mailbox it goes to, before any copy is stored. The
+// copies for one tenant count together against its cap, and the tenant's usage, a read of all its
+// accounts, is taken once per plan. Usage by others after that is seen by the store only.
+type QuotaPlan struct {
+	ib       *Inbox
+	reserved map[uint32]bool       // accounts that already have their copy counted
+	tenants  map[uint32]*tenantUse // by account id; nil when its tenant has no cap
+}
+
+type tenantUse struct {
+	limit, used uint64
+	copies      uint64 // reserved
+}
+
+// NewQuotaPlan returns a plan with no copy reserved.
+func (ib *Inbox) NewQuotaPlan() *QuotaPlan {
+	return &QuotaPlan{ib: ib, reserved: map[uint32]bool{}, tenants: map[uint32]*tenantUse{}}
+}
+
+// Check reports whether a copy of size bytes fits each of accountIDs, on top of the reserved ones:
+// ErrLargerThanQuota when it never can, ErrOverQuota when it does not now.
+func (p *QuotaPlan) Check(ctx context.Context, accountIDs []uint32, size uint64) error {
+	added := map[uint32]bool{}
+	copies := map[*tenantUse]uint64{}
+	for _, id := range accountIDs {
+		if p.reserved[id] || added[id] {
+			continue
+		}
+		added[id] = true
+		if err := p.ib.checkAccountQuota(ctx, id, size, 1); err != nil {
+			return err
+		}
+		t, err := p.tenant(ctx, id)
+		if err != nil {
+			return err
+		}
+		if t == nil {
+			continue
+		}
+		copies[t]++
+		if size > t.limit {
+			return ErrLargerThanQuota
+		}
+		if t.used+(t.copies+copies[t])*size > t.limit {
+			return ErrOverQuota
+		}
+	}
+	return nil
+}
+
+// Reserve counts a copy for each of accountIDs in later checks; call it after a Check of them.
+func (p *QuotaPlan) Reserve(accountIDs []uint32) {
+	for _, id := range accountIDs {
+		if p.reserved[id] {
+			continue
+		}
+		p.reserved[id] = true
+		if t := p.tenants[id]; t != nil {
+			t.copies++
+		}
+	}
+}
+
+func (p *QuotaPlan) tenant(ctx context.Context, accountID uint32) (*tenantUse, error) {
+	if t, ok := p.tenants[accountID]; ok || p.ib.tenantCapFn == nil {
+		return t, nil
+	}
+	limit, ids, err := p.ib.tenantCapFn(ctx, accountID)
+	if err != nil {
+		return nil, err
+	}
+	if limit == 0 {
+		p.tenants[accountID] = nil
+		return nil, nil
+	}
+	used, err := p.ib.StorageUsed(ctx, ids)
+	if err != nil {
+		return nil, err
+	}
+	t := &tenantUse{limit: limit, used: used}
+	for _, id := range ids {
+		p.tenants[id] = t
+	}
+	p.tenants[accountID] = t
+	return t, nil
+}
+
+// checkAccountQuota checks the limits of accountID alone, not its tenant's cap.
+func (ib *Inbox) checkAccountQuota(ctx context.Context, accountID uint32, addBytes uint64, addMessages uint32) error {
 	rec, err := ib.loadQuotaRecord(ctx, accountID)
 	if err != nil {
 		return err
 	}
 	storageLimit, messageLimit := ib.quotaLimits(ctx, accountID, rec)
+	if storageLimit > 0 && addBytes > storageLimit {
+		return ErrLargerThanQuota // before the limits that expunging can free
+	}
 	if messageLimit > 0 && uint64(rec.MessagesUsed)+uint64(addMessages) > uint64(messageLimit) {
 		return ErrOverQuota
 	}
 	if storageLimit > 0 && rec.StorageUsed+addBytes > storageLimit {
 		return ErrOverQuota
+	}
+	return nil
+}
+
+func (ib *Inbox) checkQuota(ctx context.Context, accountID uint32, addBytes uint64, addMessages uint32) error {
+	if err := ib.checkAccountQuota(ctx, accountID, addBytes, addMessages); err != nil {
+		return err
 	}
 	// shortcut: the tenant cap spans accounts, so it is checked here only, outside the store
 	// transaction; concurrent stores in one tenant all pass it (each account's own limit still

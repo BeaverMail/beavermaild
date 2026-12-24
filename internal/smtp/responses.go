@@ -60,6 +60,8 @@ const (
 	replyConnectionRejected  = "554 5.7.1 Connection refused"
 	replyConnectionTempfail  = "421 4.7.0 Service temporarily unavailable, closing connection"
 	replyMailboxFull         = "552 5.2.2 Mailbox full"
+	replyRcptMailboxFull     = "452 4.2.2 Mailbox full"                      // at RCPT: the sender retries this recipient only
+	replyRcptOverQuotaSize   = "552 5.2.3 Message larger than mailbox quota" // at RCPT: retrying cannot help (RFC 1870 6.4)
 )
 
 // Abuse limits (RFC 5321 7.8). Postfix and Exim use the same orders of magnitude.

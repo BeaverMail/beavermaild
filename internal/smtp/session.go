@@ -72,12 +72,14 @@ type session struct {
 	mailFrom  string // "" is the null reverse-path (bounces); inTxn tells whether MAIL was accepted
 	inTxn     bool
 	held      *bytes.Buffer // replies RFC 2920 3.2 (2) lets go out together; nil when not holding
-	txnRcpts  int           // RCPT commands accepted in this transaction
+	txnRcpts  int           // RCPT commands accepted, or refused for quota, in this transaction
 	mailRet   mail.RetMode
 	mailEnvid string
 	mailBody  string
 	mailUTF8  bool
+	mailSize  int // SIZE declared in MAIL (RFC 1870), 0 when absent
 	rcpt      []rcptTarget
+	quota     *mail.QuotaPlan // copies of the accepted recipients; nil until the first local one
 
 	// Session-wide abuse counters (RFC 5321 7.8).
 	goodRcpts, badRcpts, unknownCmds int
@@ -489,6 +491,7 @@ func (s *session) handleMail(ctx context.Context, arg string) (blockMail bool, e
 		s.mailBody = body
 	}
 	s.mailUTF8 = mailParams.SMTPUTF8 || addressNeedsUTF8(addr)
+	s.mailSize = declaredSize
 	s.checkSPFMailFrom(ctx)
 	if out, err := s.runFilter(ctx, FilterPhaseMail, nil, ""); err != nil {
 		return true, err
@@ -665,6 +668,27 @@ func (s *session) addRcpt(ctx context.Context, addr string, targets ...rcptTarge
 			return s.writef(replyRcptOK)
 		}
 	}
+	// A full mailbox is refused here, for this recipient only: found at the end of DATA it refuses
+	// the message for every recipient (one reply, RFC 5321 4.2.5). With the SIZE of MAIL the message
+	// must fit, without it there must be some room. After the duplicate check and the greylist: the
+	// check reads the store. It counts toward MaxRecipients instead of MaxErrors (see writef).
+	local := localAccounts(targets)
+	if len(local) > 0 {
+		if s.quota == nil {
+			s.quota = s.inbox.NewQuotaPlan()
+		}
+		err := s.quota.Check(ctx, local, uint64(max(s.mailSize, 1)))
+		if errors.Is(err, mail.ErrOverQuota) {
+			s.txnRcpts++
+			if errors.Is(err, mail.ErrLargerThanQuota) {
+				return s.writef(replyRcptOverQuotaSize)
+			}
+			return s.writef(replyRcptMailboxFull)
+		}
+		if err != nil {
+			return err
+		}
+	}
 	n := len(s.rcpt)
 	s.rcpt = append(s.rcpt, targets...)
 	if out, err := s.runFilter(ctx, FilterPhaseRcpt, []string{addr}, ""); err != nil {
@@ -678,9 +702,23 @@ func (s *session) addRcpt(ctx context.Context, addr string, targets ...rcptTarge
 		}
 		return s.writef(reply)
 	}
+	if len(local) > 0 {
+		s.quota.Reserve(local)
+	}
 	s.txnRcpts++
 	s.goodRcpts++
 	return s.writef(replyRcptOK)
+}
+
+// localAccounts returns the mailboxes among targets: not the outbound queue, not a report store.
+func localAccounts(targets []rcptTarget) []uint32 {
+	var ids []uint32
+	for _, t := range targets {
+		if t.accountID != 0 && t.report == "" {
+			ids = append(ids, t.accountID)
+		}
+	}
+	return ids
 }
 
 // unknownRcpt answers an unknown recipient; a session that mostly probes unknown addresses is closed
@@ -1021,7 +1059,9 @@ func (s *session) reset() {
 	s.mailEnvid = ""
 	s.mailBody = ""
 	s.mailUTF8 = false
+	s.mailSize = 0
 	s.rcpt = s.rcpt[:0]
+	s.quota = nil
 	if s.spool != nil {
 		s.spool.close()
 		s.spool, s.bdatCR = nil, nil
@@ -1074,6 +1114,24 @@ func (s *session) finishDelivery(ctx context.Context, header []byte) error {
 	// Final delivery (RFC 5321 §4.4): local copies carry the envelope sender as Return-Path,
 	// replacing any the message brought along; relayed copies get none (the last hop adds it).
 	local := prependHeader(stripHeaderFields(header, "Return-Path", nil), "Return-Path", "<"+s.mailFrom+">")
+	// DATA has one reply for every recipient (RFC 5321 4.2.5): a full mailbox found after the first
+	// copy was stored left that copy in place under a 552, and a retry delivered it twice. All the
+	// mailboxes are checked together, with the real size, before any gets the message.
+	// shortcut: quota can still fill between this check and DeliverBlob (concurrent deliveries), or
+	// storage fail midway; both leave a partial delivery. Per-recipient replies need LMTP-style DATA.
+	size := uint64(len(local)) + uint64(s.spool.bodyN)
+	if err := s.inbox.NewQuotaPlan().Check(ctx, localAccounts(s.rcpt), size); err != nil {
+		reply := replyMailboxFull
+		if !errors.Is(err, mail.ErrOverQuota) {
+			s.log.Warn("quota check failed", slog.Any("err", err))
+			reply = replyLocalError
+		}
+		if err := s.writef(reply); err != nil {
+			return err
+		}
+		s.reset()
+		return nil
+	}
 	delivered := make(map[uint32]bool) // one copy per mailbox even when aliases or catch-all overlap
 	var localBlob *mail.StoredBlob
 	for _, t := range s.rcpt {
@@ -1181,10 +1239,14 @@ func (s *session) notifyLocalSuccess(ctx context.Context, header []byte) {
 	if s.principal.AccountID == 0 && s.authState.SPFMailFrom != "pass" {
 		return
 	}
+	// One DSN per RCPT address: an alias has a target per mailbox, and delivery to them is final, as
+	// to a list (RFC 3461 5.2.7.1). Before, an alias of N mailboxes sent N identical DSNs.
+	notified := map[string]bool{}
 	for _, t := range s.rcpt {
-		if t.accountID == 0 || t.report != "" || !mail.NotifyWanted(t.notify, mail.DSNActionDelivered) {
+		if t.accountID == 0 || t.report != "" || !mail.NotifyWanted(t.notify, mail.DSNActionDelivered) || notified[t.address] {
 			continue
 		}
+		notified[t.address] = true
 		dsn := mail.BuildDSN(mail.DSNBuildOpts{
 			ReturnPath: s.mailFrom, FinalRcpt: t.address, Orcpt: t.orcpt, Envid: s.mailEnvid, Ret: s.mailRet,
 			Action: mail.DSNActionDelivered, Status: "2.0.0", OriginalRaw: header, Hostname: s.hostname,
@@ -1357,9 +1419,14 @@ func (s *session) writef(format string, args ...any) error {
 	if line[0] == '4' || line[0] == '5' {
 		s.log.Info("smtp reply", "ip", s.clientIP(), "cmd", s.curCmd, "from", s.mailFrom, "reply", strings.TrimRight(line, "\r\n"), "submission", s.submission, "tls", tlsload.Describe(s.conn))
 	}
-	// MaxErrors: refusals count, but 452 for too many recipients is counted by handleRcpt.
-	if (line[0] == '4' || line[0] == '5') && format != replyTooManyRcpts {
-		s.errReplies++
+	// MaxErrors: refusals count, but 452 for too many recipients is counted by handleRcpt, and a full
+	// mailbox is no client error: 21 of them closed the session, and no other recipient got the mail.
+	switch format {
+	case replyTooManyRcpts, replyRcptMailboxFull, replyRcptOverQuotaSize:
+	default:
+		if line[0] == '4' || line[0] == '5' {
+			s.errReplies++
+		}
 	}
 	if s.held != nil {
 		s.held.WriteString(line)

@@ -4,7 +4,9 @@ import (
 	"bufio"
 	"context"
 	"net"
+	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -236,5 +238,232 @@ func TestRFC3461RelayParameters(t *testing.T) {
 	if got := <-lines; strings.Contains(got[0]+got[1], "RET=") || strings.Contains(got[0]+got[1], "ENVID=") ||
 		strings.Contains(got[0]+got[1], "NOTIFY=") || strings.Contains(got[0]+got[1], "ORCPT=") {
 		t.Fatalf("parameters invented: %q %q", got[0], got[1])
+	}
+}
+
+// RFC 3461 5.2.7.1: delivery to an alias's mailboxes is final, so NOTIFY=SUCCESS on the alias gets
+// one "delivered" DSN. Before: one per target mailbox, identical.
+func TestRFC3461AliasOneSuccessDSN(t *testing.T) {
+	t.Parallel()
+	conn, read, inbox, dir := spfDial(t, "v=spf1 +all")
+	ctx := context.Background()
+	dom, err := dir.LookupDomain(ctx, "localhost")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := dir.CreateAccount(ctx, dom.ID, "carol", "secret-pass-2"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := dir.CreateAlias(ctx, "localhost", "team", []string{"alice@localhost", "carol@localhost"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, st := range []struct{ send, want string }{
+		{"MAIL FROM:<bob@example.org>", "250"},
+		{"RCPT TO:<team@localhost> NOTIFY=SUCCESS", "250"},
+		{"DATA", "354"},
+		{"From: bob@example.org\r\nSubject: hi\r\n\r\nbody\r\n.", "250"},
+	} {
+		send(t, conn, st.send)
+		expect(t, read, st.want)
+	}
+	bob, _, err := dir.ResolveEmail(ctx, "bob@example.org")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if msgs, err := inbox.List(ctx, bob.ID, mail.InboxMailboxID); err != nil || len(msgs) != 1 {
+		t.Fatalf("want 1 DSN for the alias, got %d (%v)", len(msgs), err)
+	}
+}
+
+// A full mailbox is refused at RCPT with 452 4.2.2, for that recipient only: the others get the
+// message. Before: found at the end of DATA, it refused the message for every recipient.
+func TestRCPTRefusesFullMailbox(t *testing.T) {
+	t.Parallel()
+	conn, read, inbox, dir := spfDial(t, "v=spf1 +all")
+	ctx := context.Background()
+	dom, err := dir.LookupDomain(ctx, "localhost")
+	if err != nil {
+		t.Fatal(err)
+	}
+	carol, err := dir.CreateAccount(ctx, dom.ID, "carol", "secret-pass-2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	alice, _, err := dir.ResolveEmail(ctx, "alice@localhost")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := inbox.Deliver(ctx, alice.ID, []byte("Subject: old\r\n\r\nx\r\n")); err != nil {
+		t.Fatal(err)
+	}
+	inbox.SetQuotaDefaults(mail.QuotaDefaults{Messages: 1, StorageBytes: 4096}) // alice is full, carol empty
+	for _, st := range []struct{ send, want string }{
+		{"MAIL FROM:<bob@example.org>", "250"},
+		{"RCPT TO:<alice@localhost>", "452 4.2.2"},
+		{"RCPT TO:<carol@localhost>", "250"},
+		{"DATA", "354"},
+		{"From: bob@example.org\r\nSubject: hi\r\n\r\nbody\r\n.", "250"},
+		// RFC 1870 6.4: a declared SIZE over the whole quota never fits, so the refusal is permanent.
+		{"MAIL FROM:<bob@example.org> SIZE=10000", "250"},
+		{"RCPT TO:<carol@localhost>", "552 5.2.3"},
+		{"RSET", "250"},
+	} {
+		send(t, conn, st.send)
+		expect(t, read, st.want)
+	}
+	if msgs, err := inbox.List(ctx, carol.ID, mail.InboxMailboxID); err != nil || len(msgs) != 1 {
+		t.Fatalf("carol has %d messages, want 1 (%v)", len(msgs), err)
+	}
+}
+
+// RFC 5321 4.2.5: DATA has one reply for all recipients. When the message itself does not fit (no
+// SIZE declared), it is refused for every local recipient before any copy is stored. Before: carol
+// kept a copy under the 552, and a client that retried gave her two.
+func TestLocalDeliveryAllOrNothingOnQuota(t *testing.T) {
+	t.Parallel()
+	conn, read, inbox, dir := spfDial(t, "v=spf1 +all")
+	ctx := context.Background()
+	dom, err := dir.LookupDomain(ctx, "localhost")
+	if err != nil {
+		t.Fatal(err)
+	}
+	carol, err := dir.CreateAccount(ctx, dom.ID, "carol", "secret-pass-2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	alice, _, err := dir.ResolveEmail(ctx, "alice@localhost")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := inbox.Deliver(ctx, alice.ID, []byte("Subject: old\r\n\r\n"+strings.Repeat("x", 900)+"\r\n")); err != nil {
+		t.Fatal(err)
+	}
+	inbox.SetQuotaDefaults(mail.QuotaDefaults{StorageBytes: 1024}) // alice has room for less than this message
+	for _, st := range []struct{ send, want string }{
+		{"MAIL FROM:<bob@example.org>", "250"},
+		{"RCPT TO:<carol@localhost>", "250"},
+		{"RCPT TO:<alice@localhost>", "250"},
+		{"DATA", "354"},
+		{"From: bob@example.org\r\nSubject: hi\r\n\r\n" + strings.Repeat("y", 300) + "\r\n.", "552 5.2.2"},
+	} {
+		send(t, conn, st.send)
+		expect(t, read, st.want)
+	}
+	if msgs, err := inbox.List(ctx, carol.ID, mail.InboxMailboxID); err != nil || len(msgs) != 0 {
+		t.Fatalf("carol has %d messages under a 552 (%v)", len(msgs), err)
+	}
+}
+
+// Without SIZE a mailbox with no byte left is refused at RCPT, and full mailboxes are not client
+// errors: before, the 21st closed the session (MaxErrors) and no other recipient got the message.
+func TestRCPTFullMailboxesKeepSession(t *testing.T) {
+	t.Parallel()
+	conn, read, inbox, dir := spfDial(t, "v=spf1 +all")
+	ctx := context.Background()
+	alice, _, err := dir.ResolveEmail(ctx, "alice@localhost")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := inbox.Deliver(ctx, alice.ID, []byte("Subject: old\r\n\r\nx\r\n")); err != nil {
+		t.Fatal(err)
+	}
+	st, err := inbox.QuotaStatus(ctx, alice.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := inbox.SetQuotaLimits(ctx, alice.ID, &st.StorageUsed, nil); err != nil {
+		t.Fatal(err)
+	}
+	cmd := func(line, want string) {
+		t.Helper()
+		send(t, conn, line)
+		expect(t, read, want)
+	}
+	cmd("MAIL FROM:<x@example.org>", "250")
+	for range smtp.MaxErrors + 5 {
+		cmd("RCPT TO:<alice@localhost>", "452 4.2.2")
+	}
+	cmd("RCPT TO:<bob@example.org>", "250")
+	cmd("DATA", "354")
+	cmd("From: x@example.org\r\nSubject: hi\r\n\r\nbody\r\n.", "250")
+	// They count toward MaxRecipients, so a client cannot repeat them forever.
+	cmd("MAIL FROM:<x@example.org>", "250")
+	for range smtp.MaxRecipients {
+		cmd("RCPT TO:<alice@localhost>", "452 4.2.2")
+	}
+	cmd("RCPT TO:<alice@localhost>", "452 4.5.3")
+}
+
+// The copies of one message count together against the tenant's cap, at RCPT (SIZE) and after DATA
+// (no SIZE). Before: each mailbox was checked alone, and two of three kept a copy under the 552.
+// The tenant's usage, a read of all its accounts, is taken once per transaction, not per RCPT.
+func TestTenantCapCountsEveryCopy(t *testing.T) {
+	t.Parallel()
+	conn, read, inbox, dir := spfDial(t, "v=spf1 +all")
+	ctx := context.Background()
+	tenant, err := dir.CreateTenant(ctx, "capped", "", 5000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dom, err := dir.CreateDomain(ctx, tenant.ID, "capped.example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ids []uint32
+	for _, name := range []string{"u0", "u1", "u2"} {
+		acc, err := dir.CreateAccount(ctx, dom.ID, name, "secret-pass-3")
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, acc.ID)
+	}
+	var scans atomic.Int32
+	inbox.SetTenantStorageCapFunc(func(ctx context.Context, id uint32) (uint64, []uint32, error) {
+		scans.Add(1)
+		return dir.TenantStorageCap(ctx, id)
+	})
+	cmd := func(line, want string) {
+		t.Helper()
+		send(t, conn, line)
+		expect(t, read, want)
+	}
+	copies := func() (n []int) {
+		t.Helper()
+		for _, id := range ids {
+			msgs, err := inbox.List(ctx, id, mail.InboxMailboxID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			n = append(n, len(msgs))
+		}
+		return n
+	}
+	body := "From: x@example.org\r\nSubject: hi\r\n\r\n" + strings.Repeat(strings.Repeat("y", 70)+"\r\n", 28) + "."
+
+	cmd("MAIL FROM:<x@example.org>", "250")
+	for _, u := range []string{"u0", "u1", "u2"} {
+		cmd("RCPT TO:<"+u+"@capped.example>", "250")
+	}
+	cmd("DATA", "354")
+	cmd(body, "552 5.2.2")
+	if got := copies(); !slices.Equal(got, []int{0, 0, 0}) {
+		t.Fatalf("copies %v under a 552", got)
+	}
+
+	scans.Store(0)
+	cmd("MAIL FROM:<x@example.org> SIZE=2400", "250")
+	cmd("RCPT TO:<u0@capped.example>", "250")
+	for range 10 {
+		cmd("RCPT TO:<u0@capped.example>", "250") // repeated: nothing to check, nothing more reserved
+	}
+	cmd("RCPT TO:<u1@capped.example>", "250")
+	cmd("RCPT TO:<u2@capped.example>", "452 4.2.2")
+	if n := scans.Load(); n != 1 {
+		t.Fatalf("tenant usage read %d times for 13 RCPT, want 1", n)
+	}
+	cmd("DATA", "354")
+	cmd(body, "250")
+	if got := copies(); !slices.Equal(got, []int{1, 1, 0}) {
+		t.Fatalf("copies %v, want u0 and u1", got)
 	}
 }

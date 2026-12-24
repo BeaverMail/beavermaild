@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- Fix (DSN, RFC 3461 5.2.7.1): `NOTIFY=SUCCESS` to an alias of several mailboxes sends one "delivered"
+  notification, not one per mailbox.
+- Fix (local delivery, RFC 5321 4.2.5): a full mailbox is refused at RCPT with `452 4.2.2`, for that
+  recipient only (with `SIZE`, the declared size must fit); the other recipients get the message. A
+  declared size over the whole quota gets `552 5.2.3` (RFC 1870 6.4). These refusals count toward the
+  1000 recipients of a transaction, not toward the 20 errors that close a session. The copies of one
+  message count together against the tenant's storage cap.
+  Before, it was found at the end of DATA and refused with `552` for every recipient, while the
+  mailboxes checked first kept their copy, delivered twice when the client retried. A message that
+  only overflows once received (no `SIZE`) is still refused at the end of DATA, now before any copy
+  is stored.
 - Security (DMARC/TLS-RPT reports, RFC 9990 8.1): reports are read one record at a time and kept only
   as a summary. Before, every record was kept: 1000 reports of 143 KiB each (100k records apiece,
   sendable by anyone to `dmarc-reports@`) made one listing of the domain's reports need about 17 GB,
