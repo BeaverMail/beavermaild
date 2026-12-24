@@ -288,7 +288,7 @@ Policies are cached in `<data_dir>/mta-sts-cache.json`, so they survive a restar
 is fetched again 5 minutes after startup and then daily; a failed refresh logs `mta-sts: policy refresh
 failed` (with the expiry of the cached policy), except for mode `none`. After a failed fetch the same
 policy id is not fetched again for 5 minutes. The cache holds at most 10000 domains (the least recently
-fetched goes first); a policy with more than 100 `mx` lines is ignored.
+fetched goes first); a policy with more than 100 `mx` lines, or 8 KB of `mx` names, is ignored.
 
 Through a relay (global `smtp.relay` or per-domain), the relay host name is the policy domain
 (RFC 8461 3.4): under `enforce` the relay must match the policy `mx`, offer STARTTLS and present a valid

@@ -2,11 +2,17 @@ package mtasts
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/BeaverMail/beavermaild/internal/security"
 )
@@ -72,5 +78,87 @@ func TestPolicyFetchContentTypeAndSize(t *testing.T) {
 	defer srv.Close()
 	if _, err := fetchPolicy(context.Background(), policyClient(true), srv.URL+policyPath); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// Each fetch closes its connection: kept alive, it stayed open for as long as the policy host liked,
+// one per recipient domain, and recipient domains are chosen by whoever asks for a DSN. A response
+// header far larger than any real one is refused (it was accepted up to 10 MB).
+func TestPolicyFetchClosesConnectionAndBoundsHeader(t *testing.T) {
+	t.Parallel()
+	closed := make(chan struct{}, 3)
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/big" {
+			w.Header().Set("X-Big", strings.Repeat("h", 1<<20))
+		}
+		w.Header().Set("Content-Type", "text/plain")
+		if r.URL.Path == "/type" {
+			w.Header().Set("Content-Type", strings.Repeat("\xff", 12000))
+		}
+		_, _ = w.Write([]byte("version: STSv1\n"))
+	}))
+	srv.Config.ConnState = func(_ net.Conn, s http.ConnState) {
+		if s == http.StateClosed {
+			closed <- struct{}{}
+		}
+	}
+	srv.Start()
+	t.Cleanup(srv.Close)
+	client := policyClient(true)
+	if _, err := fetchPolicy(context.Background(), client, srv.URL+policyPath); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-closed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("connection still open after the fetch")
+	}
+	if _, err := fetchPolicy(context.Background(), client, srv.URL+"/big"); err == nil {
+		t.Fatal("1 MiB response header accepted")
+	}
+	// The refused content type is quoted in the error, which a failed refresh logs.
+	if _, err := fetchPolicy(context.Background(), client, srv.URL+"/type"); err == nil || len(err.Error()) > 1000 {
+		t.Fatalf("content type error: %.200v", err)
+	}
+}
+
+// The mx names of a policy are bounded together, when parsed and when loaded from the cache file.
+func TestPolicyMXBytesBounded(t *testing.T) {
+	t.Parallel()
+	body := func(n int) string {
+		return "version: STSv1\nmode: enforce\nmax_age: 86400\n" + strings.Repeat("mx: "+strings.Repeat("a", 60)+".example.org\n", n)
+	}
+	if _, err := parsePolicy("example.org", body(100), "1"); err != nil {
+		t.Fatalf("100 ordinary names: %v", err)
+	}
+	huge := strings.Repeat("a", maxMXBytes+1)
+	if _, err := parsePolicy("example.org", "version: STSv1\nmode: enforce\nmax_age: 86400\nmx: "+huge+"\n", "1"); err == nil {
+		t.Fatal("oversized mx accepted")
+	}
+	// Names no MX can have are dropped, the others stay in force.
+	p, err := parsePolicy("example.org", "version: STSv1\nmode: enforce\nmax_age: 86400\nmx: "+strings.Repeat("<", 8000)+
+		"\nmx: *.bücher.example\nmx: mx_1.example.org.\n", "1")
+	if err != nil || !slices.Equal(p.MX, []string{"*.xn--bcher-kva.example", "mx_1.example.org"}) {
+		t.Fatalf("policy %.200v, %v", p, err)
+	}
+	if _, err := parsePolicy("example.org", huge, "1"); err == nil || len(err.Error()) > 200 {
+		t.Fatalf("error of %d bytes goes to the log", len(err.Error()))
+	}
+	path := filepath.Join(t.TempDir(), "cache.json")
+	entries := map[string]diskEntry{"example.org": {Fetched: time.Now().Add(-time.Minute),
+		Policy: &Policy{Domain: "example.org", Mode: ModeEnforce, MX: []string{huge}, MaxAge: time.Hour, PolicyID: "1"}}}
+	data, err := json.Marshal(entries)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	r := NewResolver()
+	if err := r.LoadCache(path); err != nil {
+		t.Fatal(err)
+	}
+	if r.cached("example.org") != nil {
+		t.Fatal("oversized policy loaded from the cache file")
 	}
 }

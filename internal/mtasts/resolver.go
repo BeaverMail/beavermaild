@@ -214,6 +214,10 @@ func policyClient(allowPrivate bool) *http.Client {
 	return &http.Client{
 		Timeout: fetchTimeout,
 		Transport: &http.Transport{DialContext: dialer.DialContext, Proxy: nil,
+			// One file per domain, fetched rarely: a kept connection is hardly ever reused, and without a
+			// limit it stayed open until the policy host closed it, one per domain contacted.
+			DisableKeepAlives:      true,
+			MaxResponseHeaderBytes: 16 << 10,
 			TLSClientConfig: &tls.Config{CipherSuites: tlsload.AEADSuites, // RFC 9325 4.2
 				VerifyConnection: func(cs tls.ConnectionState) error { // RFC 9325 7.5
 					if len(cs.VerifiedChains) == 0 {
@@ -243,7 +247,7 @@ func fetchPolicy(ctx context.Context, client *http.Client, url string) ([]byte, 
 	}
 	// 3.2 SHOULD: only text/plain, against hosts that let users put other content at a chosen path.
 	if mt, _, err := mime.ParseMediaType(resp.Header.Get("Content-Type")); err != nil || mt != "text/plain" {
-		return nil, fmt.Errorf("mta-sts: fetch %s: content type %q", url, resp.Header.Get("Content-Type"))
+		return nil, fmt.Errorf("mta-sts: fetch %s: content type %.100q", url, resp.Header.Get("Content-Type"))
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, defaultMaxBody+1))
 	if err == nil && len(body) > defaultMaxBody {

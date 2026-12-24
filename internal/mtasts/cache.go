@@ -52,7 +52,7 @@ func (r *Resolver) LoadCache(path string) error {
 			break
 		}
 		p := e.Policy
-		if p == nil || normalizeHost(domain) != domain || p.Domain != domain || p.MaxAge < 0 ||
+		if p == nil || normalizeHost(domain) != domain || p.Domain != domain || p.MaxAge < 0 || checkMXSize(p.MX) != nil ||
 			p.Mode != ModeNone && p.Mode != ModeTesting && p.Mode != ModeEnforce ||
 			e.Fetched.After(r.now()) || r.now().Sub(e.Fetched) >= p.MaxAge {
 			continue

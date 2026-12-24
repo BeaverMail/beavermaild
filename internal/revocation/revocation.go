@@ -61,8 +61,10 @@ func New(allowPrivate bool) *Checker {
 	}
 	return &Checker{
 		client: &http.Client{
-			Timeout:   fetchTimeout,
-			Transport: &http.Transport{DialContext: dialer.DialContext, Proxy: nil},
+			Timeout: fetchTimeout,
+			// As the MTA-STS client: one file per host, nothing to reuse a connection for.
+			Transport: &http.Transport{DialContext: dialer.DialContext, Proxy: nil,
+				DisableKeepAlives: true, MaxResponseHeaderBytes: 16 << 10},
 		},
 		now:   time.Now,
 		cache: make(map[string]*entry),

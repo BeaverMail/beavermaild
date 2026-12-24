@@ -54,6 +54,21 @@ const maxAgeLimit = 31557600
 // no policy, which only affects the domain publishing it.
 const maxMXPatterns = 100
 
+// maxMXBytes bounds the names of those patterns together. The cache is rewritten whole at every new
+// policy, and 1000 policies filled to the 64 KB of a body made it 61 MiB.
+const maxMXBytes = 8 << 10
+
+func checkMXSize(mx []string) error {
+	n := 0
+	for _, pattern := range mx {
+		n += len(pattern)
+	}
+	if len(mx) > maxMXPatterns || n > maxMXBytes {
+		return fmt.Errorf("mta-sts: %d mx patterns of %d bytes, over %d or %d", len(mx), n, maxMXPatterns, maxMXBytes)
+	}
+	return nil
+}
+
 // parsePolicy parses the HTTPS policy file body for domain (RFC 8461 3.2).
 func parsePolicy(domain string, body string, policyID string) (*Policy, error) {
 	p := &Policy{Domain: domain, PolicyID: policyID}
@@ -65,12 +80,16 @@ func parsePolicy(domain string, body string, policyID string) (*Policy, error) {
 		}
 		key, val, ok := strings.Cut(line, ":")
 		if !ok {
-			return nil, fmt.Errorf("mta-sts: invalid policy line %q", line)
+			return nil, fmt.Errorf("mta-sts: invalid policy line %.100q", line)
 		}
 		key = strings.TrimSpace(strings.ToLower(key))
 		val = strings.TrimSpace(val)
 		if key == "mx" {
-			p.MX = append(p.MX, normalizeHost(val))
+			// A name with any other character matches no MX. Kept, it took up to six times its size in
+			// the cache file ("<" is \u003c in JSON), past the bound of maxMXBytes.
+			if mx := normalizeHost(val); strings.Trim(mx, "abcdefghijklmnopqrstuvwxyz0123456789-_.*") == "" {
+				p.MX = append(p.MX, mx)
+			}
 			continue
 		}
 		if seen[key] {
@@ -80,18 +99,18 @@ func parsePolicy(domain string, body string, policyID string) (*Policy, error) {
 		switch key {
 		case "version":
 			if val != "STSv1" {
-				return nil, fmt.Errorf("mta-sts: unsupported version %q", val)
+				return nil, fmt.Errorf("mta-sts: unsupported version %.100q", val)
 			}
 		case "mode":
 			switch Mode(strings.ToLower(val)) {
 			case ModeNone, ModeTesting, ModeEnforce:
 				p.Mode = Mode(strings.ToLower(val))
 			default:
-				return nil, fmt.Errorf("mta-sts: invalid mode %q", val)
+				return nil, fmt.Errorf("mta-sts: invalid mode %.100q", val)
 			}
 		case "max_age":
 			if val == "" || len(val) > 10 || strings.Trim(val, "0123456789") != "" {
-				return nil, fmt.Errorf("mta-sts: invalid max_age %q", val)
+				return nil, fmt.Errorf("mta-sts: invalid max_age %.100q", val)
 			}
 			sec, _ := strconv.ParseInt(val, 10, 64)
 			p.MaxAge = time.Duration(min(sec, maxAgeLimit)) * time.Second
@@ -105,8 +124,8 @@ func parsePolicy(domain string, body string, policyID string) (*Policy, error) {
 	if len(p.MX) == 0 && p.Mode != ModeNone {
 		return nil, fmt.Errorf("mta-sts: missing mx")
 	}
-	if len(p.MX) > maxMXPatterns {
-		return nil, fmt.Errorf("mta-sts: %d mx patterns, over %d", len(p.MX), maxMXPatterns)
+	if err := checkMXSize(p.MX); err != nil {
+		return nil, err
 	}
 	return p, nil
 }
