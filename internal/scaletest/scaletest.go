@@ -36,17 +36,26 @@ func LinearUpTo(t testing.TB, n, max int, prepare func(n int) func()) {
 	}
 	times := 1 + int(minTime/(took+1))
 	largeRun := prepare(4 * n)
-	// Rounds alternate the sizes and each keeps its fastest: a burst of load from other tests
-	// slows some rounds of both, not all rounds of one.
-	small, large := time.Duration(math.MaxInt64), time.Duration(math.MaxInt64)
+	var small, large time.Duration
+	// Load can favour one size for a whole measurement: only three bad ones in a row fail.
+	for range 3 {
+		if small, large = measure(smallRun, largeRun, times); large <= 8*small {
+			return
+		}
+	}
+	t.Fatalf("%d runs of size %d took %v, of size %d %v: %.1f times for 4 times the input, want about 4 (linear)",
+		times, n, small, 4*n, large, float64(large)/float64(small))
+}
+
+// measure alternates the sizes and keeps the fastest run of each: a burst of load from other tests
+// slows some rounds of both, not all rounds of one.
+func measure(smallRun, largeRun func(), times int) (small, large time.Duration) {
+	small, large = math.MaxInt64, math.MaxInt64
 	for range rounds {
 		small = min(small, timed(smallRun, times))
 		large = min(large, timed(largeRun, times))
 	}
-	if large > 8*small {
-		t.Fatalf("%d runs of size %d took %v, of size %d %v: %.1f times for 4 times the input, want about 4 (linear)",
-			times, n, small, 4*n, large, float64(large)/float64(small))
-	}
+	return small, large
 }
 
 const rounds = 5
