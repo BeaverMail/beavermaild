@@ -267,6 +267,12 @@ really are private hosts, allow it:
 }
 ```
 
+The same addresses are refused to the relay of a domain (`relay_host`), which a tenant admin can set:
+otherwise it would open the internal network to them. So are the public addresses of the server itself, where
+services closed by the firewall answer (not one that only the router holds, with NAT). The message stays queued and the log says why.
+Exempt are the global `smtp.relay` and the domains of the default tenant, both the operator's.
+`outbound_allow_private` lifts the limit for every tenant, and for MX delivery too.
+
 To keep outbound SMTP (MX and relay) on one IP family, set `outbound_ip_family` to `"ipv4"` or
 `"ipv6"` (empty = both). Blocklists such as Spamhaus CSS/XBL list IPv6 by whole /64: on a server
 that shares its /64 with other customers, delisting is impossible, so send over IPv4 only:

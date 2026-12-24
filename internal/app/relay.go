@@ -2,6 +2,8 @@ package app
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"strings"
 
 	"github.com/BeaverMail/beavermaild/internal/config"
@@ -51,8 +53,15 @@ func (d remoteDeliverer) DeliverRemote(ctx context.Context, mailFrom, rcptTo str
 				cfg.RelayOptions.Password = dom.RelayPassword
 				cfg.RelayOptions.STARTTLS = dom.RelayStartTLS
 				cfg.RelayOptions.AllowPlainAuth = security.IsLoopbackAddr(cfg.Relay)
+				// Set by the tenant's admin, not by the operator: no way into our network.
+				cfg.RelayOptions.RejectOwn = dom.TenantID != directory.DefaultTenantID && cfg.MXOptions.RejectPrivate
 			}
 		}
 	}
-	return smtp.DeliverRemote(ctx, cfg, mailFrom, rcptTo, msg)
+	reply, err := smtp.DeliverRemote(ctx, cfg, mailFrom, rcptTo, msg)
+	if cfg.RelayOptions.RejectOwn && errors.Is(err, security.ErrPrivateAddr) {
+		// The sender reads this in a notification: without the address the name resolved to.
+		err = fmt.Errorf("relay %s is on this machine or an internal network, which the relay of a domain may not use (smtp.outbound_allow_private)", cfg.Relay)
+	}
+	return reply, err
 }

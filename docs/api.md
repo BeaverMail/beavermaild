@@ -154,7 +154,7 @@ deleted its `external_id` can be used again.
 | `antispam` | bool | |
 | `send_max_messages`, `send_window` | number, duration | per-domain submission rate, e.g. `100` per `"1h"`; `0`/empty = global |
 | `storage_bytes`, `messages_quota` | number | default per-account quotas; `0` = global default |
-| `relay_host`, `relay_user`, `relay_password`, `relay_starttls` | | per-domain outbound relay; on PATCH an empty `relay_password` keeps the stored one |
+| `relay_host`, `relay_user`, `relay_password`, `relay_starttls` | | per-domain outbound relay; an internal address gets `400`, except in the default tenant or with `smtp.outbound_allow_private` (see [tls-ops.md](tls-ops.md)); on PATCH an empty `relay_password` keeps the stored one |
 | `login_disabled` | bool | PATCH only, admin and provisioner only; see [Suspending a customer](#suspending-a-customer) |
 
 **PATCH is a partial update**: only the fields in the body change, omitted fields keep their stored value. To clear

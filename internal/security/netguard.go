@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"slices"
 	"strings"
 	"syscall"
 )
@@ -78,6 +79,49 @@ func RejectInternalDial(_, address string, _ syscall.RawConn) error {
 		return fmt.Errorf("%w: %s", ErrPrivateAddr, host)
 	}
 	return nil
+}
+
+// RejectInternalOrOwnDial is RejectInternalDial that also refuses the addresses of this machine, public ones
+// included: a connection to them does not cross the firewall, so it reaches services closed to the outside.
+// shortcut: an address the machine does not hold itself (a router's, 1:1 NAT) is not known here, and needs
+// a setting that lists it.
+func RejectInternalOrOwnDial(network, address string, c syscall.RawConn) error {
+	if err := RejectInternalDial(network, address, c); err != nil {
+		return err
+	}
+	host, _, _ := net.SplitHostPort(address) // checked above
+	own, err := isOwnIP(net.ParseIP(host))
+	if err != nil {
+		return err
+	}
+	if own {
+		return fmt.Errorf("%w: %s is this machine", ErrPrivateAddr, host)
+	}
+	return nil
+}
+
+// isOwnIP reports whether ip is on one of this machine's interfaces.
+func isOwnIP(ip net.IP) (bool, error) {
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
+		return false, err
+	}
+	return slices.ContainsFunc(addrs, func(a net.Addr) bool {
+		n, ok := a.(*net.IPNet)
+		return ok && n.IP.Equal(ip)
+	}), nil
+}
+
+// IsInternalAddr reports whether host:port (or host) is written as an internal address: localhost, a
+// literal IsInternalIP, or no host at all, which dials this machine. A name that resolves to one is
+// caught at connect time by RejectInternalDial.
+func IsInternalAddr(addr string) bool {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		host = addr
+	}
+	ip := net.ParseIP(strings.Trim(host, "[]"))
+	return host == "" || IsLoopbackAddr(addr) || ip != nil && IsInternalIP(ip)
 }
 
 // IsLoopbackAddr reports whether host:port (or host) names the loopback interface.

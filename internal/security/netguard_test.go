@@ -2,6 +2,7 @@ package security
 
 import (
 	"errors"
+	"net"
 	"testing"
 )
 
@@ -31,6 +32,33 @@ func TestIsLoopbackAddr(t *testing.T) {
 		"192.0.2.10:587": false, "relay.example.net:587": false, "10.0.0.5:25": false} {
 		if IsLoopbackAddr(addr) != want {
 			t.Errorf("IsLoopbackAddr(%q) = %v", addr, !want)
+		}
+	}
+}
+
+func TestIsOwnIP(t *testing.T) {
+	t.Parallel()
+	for ip, want := range map[string]bool{"127.0.0.1": true, "::ffff:127.0.0.1": true, "192.0.2.10": false} {
+		if got, err := isOwnIP(net.ParseIP(ip)); err != nil || got != want {
+			t.Errorf("%s: %v, %v, want %v", ip, got, err, want)
+		}
+	}
+	if err := RejectInternalOrOwnDial("tcp", "10.0.0.1:25", nil); !errors.Is(err, ErrPrivateAddr) {
+		t.Errorf("internal address: %v", err)
+	}
+	if err := RejectInternalOrOwnDial("tcp", "192.0.2.10:25", nil); err != nil {
+		t.Errorf("another machine: %v", err)
+	}
+}
+
+func TestIsInternalAddr(t *testing.T) {
+	for addr, want := range map[string]bool{
+		"127.0.0.1:25": true, "localhost:25": true, "LOCALHOST": true, "10.1.2.3:587": true, "[::1]:25": true,
+		"[fd00::1]:25": true, "[fd00::1]": true, "169.254.169.254:80": true, ":25": true, "": true,
+		"[::ffff:10.0.0.1]:25": true, "192.0.2.1:25": false, "[2001:db8::1]:587": false, "smtp.example.com:587": false,
+	} {
+		if got := IsInternalAddr(addr); got != want {
+			t.Errorf("%q: %v, want %v", addr, got, want)
 		}
 	}
 }

@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- Security (SSRF, multi-tenant): the relay of a domain (`relay_host`), which a tenant admin sets, no longer
+  reaches loopback, private or other internal addresses, nor the public ones of the server itself. It could
+  use an internal mail server that trusts this host, and read what other internal services answer in the
+  delay notification. An address written as such gets `400`; a name that resolves to one is refused when
+  connecting. **Check before upgrading**: a tenant other than the default one whose relay is internal, or on
+  this server, has its mail queued, with the reason in the log, and returned when the queue lifetime ends,
+  unless `smtp.outbound_allow_private` is on. The global relay and the default tenant are unchanged.
+
 ## 0.6.0
 
 A security release: tenants are isolated from one another (certificates, sender addresses), mail sent

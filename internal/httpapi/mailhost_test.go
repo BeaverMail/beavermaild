@@ -125,3 +125,45 @@ func TestDeleteStopsServingCertificate(t *testing.T) {
 		}
 	}
 }
+
+// A tenant admin cannot point the relay of a domain at our own network.
+func TestTenantAdminCannotRelayToInternalNetwork(t *testing.T) {
+	t.Parallel()
+	srv, dir := newTestAPI(t)
+	ctx := context.Background()
+	tenant, err := dir.CreateTenant(ctx, "Other", "", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dom, err := dir.CreateDomain(ctx, tenant.ID, "other.test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := dir.CreateAccountRole(ctx, dom.ID, "ta", "secret", directory.RoleTenantAdmin); err != nil {
+		t.Fatal(err)
+	}
+	// Stored before this was refused.
+	if _, err := dir.CreateDomainWithOpts(ctx, tenant.ID, "old.test", directory.DomainCreateOpts{MailHostname: "mail.old.test", RelayHost: "10.0.0.5:25"}); err != nil {
+		t.Fatal(err)
+	}
+	ta, admin := login(t, srv, "ta@other.test", "secret"), login(t, srv, "admin@api.test", "secret")
+	for _, c := range []struct {
+		tok, method, path string
+		body              map[string]any
+		want              int
+	}{
+		{ta, http.MethodPost, "/api/v1/domains", map[string]any{"name": "new.test", "mail_hostname": "mail.new.test", "relay_host": "10.0.0.5:25"}, http.StatusBadRequest},
+		{ta, http.MethodPatch, "/api/v1/domains/other.test", map[string]any{"relay_host": " localhost:25 "}, http.StatusBadRequest},
+		{ta, http.MethodPatch, "/api/v1/domains/other.test", map[string]any{"relay_host": "smtp.example.com:587"}, http.StatusOK},
+		{ta, http.MethodPatch, "/api/v1/domains/other.test", map[string]any{"relay_host": ""}, http.StatusOK},
+		{ta, http.MethodPatch, "/api/v1/domains/old.test", map[string]any{"relay_host": "10.0.0.5:25", "antispam": true}, http.StatusOK},
+		{admin, http.MethodPatch, "/api/v1/domains/api.test", map[string]any{"relay_host": "10.0.0.5:25"}, http.StatusOK},
+	} {
+		b, _ := json.Marshal(c.body)
+		res := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(res, authedJSON(t, c.method, c.path, c.tok, b))
+		if res.Code != c.want {
+			t.Errorf("%s %s %v: %d %s, want %d", c.method, c.path, c.body, res.Code, res.Body.String(), c.want)
+		}
+	}
+}

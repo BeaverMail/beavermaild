@@ -64,6 +64,9 @@ type ClientOptions struct {
 	// RejectPrivate refuses to connect to loopback, private, link-local or unspecified addresses (MX
 	// delivery: a remote domain must not make us talk to our own network).
 	RejectPrivate bool
+	// RejectOwn, for the relay of a tenant, refuses like RejectPrivate and also the public addresses of this
+	// machine. MX delivery may reach those: on port 25 it finds only this server.
+	RejectOwn bool
 	// ExactHost looks the server name up as it is, without the search list of resolv.conf: an MX host is
 	// a full name from the DNS, a relay may be a short one from the operator (see dnsname.Absolute).
 	ExactHost bool
@@ -192,7 +195,10 @@ func SendMessage(ctx context.Context, addr, mailFrom, rcptTo string, msg *mail.O
 	}()
 
 	dialer := net.Dialer{Timeout: clientDialTimeout, Resolver: opts.resolver()}
-	if opts.RejectPrivate {
+	switch {
+	case opts.RejectOwn:
+		dialer.Control = security.RejectInternalOrOwnDial
+	case opts.RejectPrivate:
 		dialer.Control = security.RejectInternalDial
 	}
 	raw, err := dialer.DialContext(ctx, opts.dialNetwork(), opts.dialAddr(addr))

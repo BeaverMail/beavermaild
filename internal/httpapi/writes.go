@@ -12,6 +12,7 @@ import (
 	"github.com/BeaverMail/beavermaild/internal/directory"
 	beaverlog "github.com/BeaverMail/beavermaild/internal/log"
 	"github.com/BeaverMail/beavermaild/internal/mail"
+	"github.com/BeaverMail/beavermaild/internal/security"
 	"github.com/BeaverMail/beavermaild/internal/servicestatus"
 	"github.com/BeaverMail/beavermaild/internal/smtp"
 	"github.com/BeaverMail/beavermaild/internal/storage"
@@ -125,6 +126,10 @@ func (s *Server) handleCreateDomain(w http.ResponseWriter, r *http.Request) {
 	}
 	if !canManageDomain(p, tenantID) {
 		writeError(w, http.StatusForbidden, "forbidden")
+		return
+	}
+	if s.relayRefused(tenantID, req.RelayHost) {
+		writeError(w, http.StatusBadRequest, errInternalRelay)
 		return
 	}
 	opts := directory.DomainCreateOpts{
@@ -249,6 +254,11 @@ func (s *Server) handlePatchDomain(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "mail_hostname cannot be empty")
 		return
 	}
+	// Only a change is refused: the panel sends every field, and an old value must not block the others.
+	if req.RelayHost != nil && strings.TrimSpace(*req.RelayHost) != dom.RelayHost && s.relayRefused(dom.TenantID, *req.RelayHost) {
+		writeError(w, http.StatusBadRequest, errInternalRelay)
+		return
+	}
 	opts := directory.DomainCreateOpts{
 		CatchAllLocal:   dom.CatchAllLocal,
 		MailHostname:    dom.MailHostname,
@@ -291,6 +301,16 @@ func (s *Server) handlePatchDomain(w http.ResponseWriter, r *http.Request) {
 	}
 	s.syncDomainRuntime(updated)
 	writeJSON(w, http.StatusOK, s.domainToDTO(r.Context(), updated))
+}
+
+const errInternalRelay = "relay_host is on an internal network: not allowed for this domain"
+
+// relayRefused reports a relay_host written as an internal address, which delivery would refuse too
+// (see remoteDeliverer).
+func (s *Server) relayRefused(tenantID uint32, relay string) bool {
+	relay = strings.TrimSpace(relay)
+	allowed := tenantID == directory.DefaultTenantID || s.remote != nil && !s.remote.MXOptions.RejectPrivate
+	return relay != "" && !allowed && security.IsInternalAddr(relay)
 }
 
 // writeDomainOptsError answers 409 for a mail hostname that belongs to someone else, 400 otherwise.
