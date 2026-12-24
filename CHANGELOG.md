@@ -1,21 +1,39 @@
 # Changelog
 
-## Unreleased
+## 0.6.0
+
+A security release: tenants are isolated from one another (certificates, sender addresses), mail sent
+by anyone can no longer exhaust the server in the ways listed below, and delivery to MX hosts is more
+robust. Upgrading is recommended to everyone, above all to servers that host several customers.
+
+**Check before upgrading:**
+
+- **Sending as another address** is refused (`550 5.7.1`): `From`, `Sender` and the topmost `Resent-From`
+  must be the authenticated account. This stops scripts that submit for other addresses, and the
+  "Redirect" of mail clients.
+- **Relay credentials** with `smtp.outbound_tls_insecure_skip_verify`: for the global relay the server
+  does not start, for a per-domain one mail stays queued. Give the relay a certificate the system trust
+  store verifies (relays on loopback are unchanged).
+- **Tenant certificates** for one of the server's own names (`tls.acme_hosts`, or covered by
+  `tls.cert_file`) are no longer served, unless the tenant is the default one. After the upgrade look for
+  `domain certificate not used` in the log.
+- **`Authentication-Results` from your own gateway** in front of this server are removed when they bear a
+  hosted domain, a name under it or a mail hostname: give the gateway another name.
+- **Account names** move to one canonical form at the first start. One whose canonical form is taken is
+  renamed `<canonical>.legacy-<id>` and logged. Back up the data directory first.
+
+### Security
 
 - Security (TLS, multi-tenant): a tenant admin could give a domain the server's own mail hostname, or
   another tenant's, with a certificate of its own, which was then served to everyone: all mail clients
-  refused the connection. `ssl_mode` `custom` and `acme` now get `409` for
-  such a name; a name under a hosted domain belongs to that domain's tenant. **Note**: a
-  certificate already stored that way by a tenant other than the default one is no longer served (a
-  warning names it). Sharing a hostname with `ssl_mode: none` works as before.
+  refused the connection. `ssl_mode` `custom` and `acme` now get `409` for such a name, and a name under
+  a hosted domain belongs to that domain's tenant. Sharing one with `ssl_mode: none` works as before.
 - Security (ACME, multi-tenant): a domain set to another tenant's mail hostname stopped the renewal of
   its certificate, and leaving the name did not restore it.
 - Security (IMAP, RFC 8314 4.1): `LOGIN` with a literal on a connection without TLS is refused before the
   server asks for the literal, so the password is not sent in clear.
 - TLS certificates (RFC 8314 4.4): the API refuses a certificate that is expired or not valid for
   `mail_hostname`, and the server logs, at startup and daily, those expired or about to expire.
-- Fix (ACME): a `tls.acme_hosts` name written with non-ASCII letters gets its certificate.
-- Fix: the certificate of a deleted domain is no longer served until the next change or restart.
 - Security (outbound DNS): MX, address and TXT (DKIM, DMARC, ARC, MTA-STS, ASN, DNSBL) lookups ask for
   the exact name, never with the `search` suffixes of `/etc/resolv.conf`. Where that domain has a
   wildcard, mail for a domain without MX, or that does not exist, went to its host. The relay name
@@ -23,19 +41,10 @@
 - Security (outbound queue): one attempt tries at most 5 MX hosts and starts no new one after 10
   minutes (a domain could list thousands of slow ones), and our own notifications hold at most 8 of the
   16 outbound slots: anyone could point them at slow servers and stop users' mail.
-- Fix (MX): when an MX host drops the connection or goes silent before any of the message is sent, the
-  next one is tried in the same attempt. Before, the backup was tried only after a refused connection
-  or a `421`, and mail waited for the primary. After the message is sent no other host is tried, so it
-  is never delivered twice. A host that refuses the session in its greeting is skipped too, and a `5xx`
-  there keeps the message queued instead of bouncing it at once (as Postfix does). The log and the
-  notification name the server that dropped the connection, instead of just `EOF`.
-- Fix (MX): one invalid name among the MX records of a domain no longer keeps its mail queued until it
-  expires: the valid ones are used.
 - Security (RFC 8601 5): forged `Authentication-Results` fields are removed also when they write our
   hostname in another form (`"mx\.example.net"`, full width, U-label of an IDN hostname), when they
   bear a hosted domain, a name under it or a domain's mail hostname, and when their version is not 1.
-  Filter plugins get the message without them (they were removed after the filter). **Note**: a gateway
-  in front of this server that reports under a hosted domain needs a name outside it.
+  Filter plugins get the message without them (they were removed after the filter).
 - Security (outbound, SSRF): MX delivery, MTA-STS and CRL fetches also refuse special-purpose networks
   (`192.0.0.0/24`, where a cloud metadata service sits, `0.0.0.0/8`, `198.18.0.0/15`, `240.0.0.0/4`,
   `::/96`, `fec0::/10`) and NAT64 or 6to4 addresses carrying an internal IPv4 one.
@@ -44,17 +53,6 @@
   stayed open until that host closed it, one per domain contacted), response headers are limited to
   16 KB, and a policy with more than 8 KB of `mx` names is ignored: 1000 oversized ones made a 61 MiB
   cache file, rewritten at every new policy.
-- Fix (DSN, RFC 3461 5.2.7.1): `NOTIFY=SUCCESS` to an alias of several mailboxes sends one "delivered"
-  notification, not one per mailbox.
-- Fix (local delivery, RFC 5321 4.2.5): a full mailbox is refused at RCPT with `452 4.2.2`, for that
-  recipient only (with `SIZE`, the declared size must fit); the other recipients get the message. A
-  declared size over the whole quota gets `552 5.2.3` (RFC 1870 6.4). These refusals count toward the
-  1000 recipients of a transaction, not toward the 20 errors that close a session. The copies of one
-  message count together against the tenant's storage cap.
-  Before, it was found at the end of DATA and refused with `552` for every recipient, while the
-  mailboxes checked first kept their copy, delivered twice when the client retried. A message that
-  only overflows once received (no `SIZE`) is still refused at the end of DATA, now before any copy
-  is stored.
 - Security (DMARC/TLS-RPT reports, RFC 9990 8.1): reports are read one record at a time and kept only
   as a summary. Before, every record was kept: 1000 reports of 143 KiB each (100k records apiece,
   sendable by anyone to `dmarc-reports@`) made one listing of the domain's reports need about 17 GB,
@@ -77,41 +75,20 @@
 - Security (SMTP submission, RFC 6409 6.3): the header `From` (every mailbox), `Sender` and the
   topmost `Resent-From` must be the authenticated account, otherwise `550 5.7.1` after the data.
   Before, an account could send mail signed with its domain's key as another tenant's address or any
-  other domain. **Breaking**: clients or scripts that submit on behalf of other addresses, and the
-  "Redirect" of mail clients, are refused.
+  other domain.
 - Security (SMTP submission, RFC 5322 3.6.3): `Bcc` fields are removed from submitted messages; before,
   a client that left them in exposed the blind recipients to everyone (CVE-2008-7281 class).
 - Security (SMTP relay, RFC 4954 14): relay credentials are no longer sent to a relay whose
   certificate was not verified. With `smtp.outbound_tls_insecure_skip_verify`, `relay_user` and
   `relay_password` (global, and every per-domain relay, which inherited the setting) went to whatever
-  answered the TLS handshake, so to anyone on the path. **Breaking**: a global relay with credentials
-  and that option now stops the server at startup, and a per-domain one fails delivery (the message
-  stays queued). Give the relay a certificate the system trust store verifies: a public CA, or a
-  private CA added to the system store (see `docs/tls-ops.md`). A relay on loopback is unchanged.
-- Fix (SMTP submission, RFC 5321 2.2.1): AUTH before EHLO, after HELO, or after STARTTLS without a
-  new EHLO gets `503 5.5.1`: AUTH exists only once an EHLO reply has listed it. `AUTH` with no
-  mechanism gets `501 5.5.4` instead of `504`.
-- SMTP: `smtp.outbound_ip_family` (`"ipv4"` or `"ipv6"`, empty = both) keeps outbound delivery (MX,
-  relay and probe) on one IP family. With `"ipv4"`, a server whose IPv6 /64 is shared and
-  blocklisted as a whole (Spamhaus CSS/XBL) stops sending from it; IPv6-only MX hosts are skipped as
-  a temporary failure.
-- Fix (SMTP, RFC 5321 3.1): a plugin refusing a client at the `connect` phase now gets `554` in
-  place of the `220` greeting, and the server answers `503` to every command until `QUIT` (at most
-  20, then 421). Before, the greeting was `220` followed by the eom-phase reply (`550`, `451`, even
-  `250` for `discard`) and a close. `tempfail` and `discard` at `connect` now send `421` and close.
-  The connect filter, with its PTR and ASN lookups, runs before the greeting.
+  answered the TLS handshake, so to anyone on the path. A private CA goes in the system trust store
+  (see `docs/tls-ops.md`).
 - Security (SMTP): a recipient repeated in one transaction is taken once, as Postfix's duplicate
   filter does. 1000 RCPT of one address queued 1000 copies (and as many success DSNs) of a message
   the send limit counts once. The match is exact on the local part, which is case-sensitive
   (`Bob@` and `bob@` stay two recipients); the first RCPT's NOTIFY and ORCPT parameters win.
 - Security (SMTP 465): the implicit TLS handshake now completes before the PTR and ASN lookups and
   the connect filter, so a client that opens the port and never finishes TLS costs none of them.
-- Fix (SMTP, RFC 5321 4.1.1.4, 4.1.1.5): `DATA` and `RSET` with an argument get `501`. `DATA x`
-  started the message, so the commands after it became message text.
-- Fix (SMTP, RFC 5321 4.1.1.1): EHLO/HELO with a control character (NUL, TAB...) in its argument
-  gets `501`; it reached the SPF lookup, the logs and the filters.
-- Fix (SMTP, RFC 5321 7.3): with `smtp.vrfy_enabled`, VRFY verifies aliases and the catch-all as
-  RCPT accepts them; it answered `550` for them.
 - Security (SMTP): at most 20 error replies (4xx/5xx) between accepted messages, as Postfix's
   `smtpd_hard_error_limit`; the next one is followed by 421 and the session ends. A client looping
   on refused commands (RCPT or DATA without MAIL, MAIL without AUTH) kept a connection open
@@ -133,8 +110,6 @@
   read, and the replies held for a group are bounded.
 - Security (SMTP): `smtp.read_timeout` (default 5 minutes) now also bounds each reply write. A
   client that pipelined commands and never read the replies held its session forever.
-- Fix (SMTP, RFC 2920 3.2 (7)): held replies go out as soon as no whole command line is buffered;
-  before, a partial line in the buffer kept them back while the server waited for the rest.
 - Security (MIME, DKIM, ARC, antispam): a header field folded over many lines no longer costs
   quadratic time. Each continuation line copied the whole field: a MIME part header, as large as
   the message, could take minutes of CPU on every IMAP BODYSTRUCTURE and antispam scan; DKIM
@@ -147,6 +122,47 @@
   its limit (8 KiB before login, 64 KiB after). Empty literals each followed by a long line let an
   anonymous client make the server hold one command of any size (22 MB in a test, then more), and
   every line copied the whole command again.
+
+### Fixes and changes
+
+- Fix (ACME): a `tls.acme_hosts` name written with non-ASCII letters gets its certificate.
+- Fix: the certificate of a deleted domain is no longer served until the next change or restart.
+- Fix (MX): when an MX host drops the connection or goes silent before any of the message is sent, the
+  next one is tried in the same attempt. Before, the backup was tried only after a refused connection
+  or a `421`, and mail waited for the primary. After the message is sent no other host is tried, so it
+  is never delivered twice. A host that refuses the session in its greeting is skipped too, and a `5xx`
+  there keeps the message queued instead of bouncing it at once (as Postfix does). The log and the
+  notification name the server that dropped the connection, instead of just `EOF`.
+- Fix (MX): one invalid name among the MX records of a domain no longer keeps its mail queued until it
+  expires: the valid ones are used.
+- Fix (DSN, RFC 3461 5.2.7.1): `NOTIFY=SUCCESS` to an alias of several mailboxes sends one "delivered"
+  notification, not one per mailbox.
+- Fix (local delivery, RFC 5321 4.2.5): a full mailbox is refused at RCPT with `452 4.2.2`, for that
+  recipient only (with `SIZE`, the declared size must fit); the other recipients get the message. A
+  declared size over the whole quota gets `552 5.2.3` (RFC 1870 6.4). Before, everyone was refused at
+  the end of DATA, while the mailboxes checked first kept their copy, delivered twice when the client
+  retried. Without `SIZE` that is still when an overflow is found, now before any copy is stored. The
+  copies of one message count together against the tenant's storage cap.
+- Fix (SMTP submission, RFC 5321 2.2.1): AUTH before EHLO, after HELO, or after STARTTLS without a
+  new EHLO gets `503 5.5.1`: AUTH exists only once an EHLO reply has listed it. `AUTH` with no
+  mechanism gets `501 5.5.4` instead of `504`.
+- SMTP: `smtp.outbound_ip_family` (`"ipv4"` or `"ipv6"`, empty = both) keeps outbound delivery (MX,
+  relay and probe) on one IP family. With `"ipv4"`, a server whose IPv6 /64 is shared and
+  blocklisted as a whole (Spamhaus CSS/XBL) stops sending from it; IPv6-only MX hosts are skipped as
+  a temporary failure.
+- Fix (SMTP, RFC 5321 3.1): a plugin refusing a client at the `connect` phase now gets `554` in
+  place of the `220` greeting, and the server answers `503` to every command until `QUIT` (at most
+  20, then 421). Before, the greeting was `220` followed by the eom-phase reply (`550`, `451`, even
+  `250` for `discard`) and a close. `tempfail` and `discard` at `connect` now send `421` and close.
+  The connect filter, with its PTR and ASN lookups, runs before the greeting.
+- Fix (SMTP, RFC 5321 4.1.1.4, 4.1.1.5): `DATA` and `RSET` with an argument get `501`. `DATA x`
+  started the message, so the commands after it became message text.
+- Fix (SMTP, RFC 5321 4.1.1.1): EHLO/HELO with a control character (NUL, TAB...) in its argument
+  gets `501`; it reached the SPF lookup, the logs and the filters.
+- Fix (SMTP, RFC 5321 7.3): with `smtp.vrfy_enabled`, VRFY verifies aliases and the catch-all as
+  RCPT accepts them; it answered `550` for them.
+- Fix (SMTP, RFC 2920 3.2 (7)): held replies go out as soon as no whole command line is buffered;
+  before, a partial line in the buffer kept them back while the server waited for the rest.
 - Fix (SMTP, RFC 2045 / RFC 3030 / RFC 6152): a NUL octet in a message is refused (554 5.6.0), by
   DATA and BDAT: it is binary content, which needs BINARYMIME (not offered). The client never
   sends one: such a message (stored with IMAP APPEND) fails for good with a DSN (5.6.0), and
