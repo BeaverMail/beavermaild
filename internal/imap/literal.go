@@ -31,7 +31,9 @@ func readsOwnLiterals(cmd string) bool { return cmd == "APPEND" }
 // continuation for synchronizing literals, reads the literal bytes and the following line,
 // and repeats. Each literal stays in arg as "{n}\r\n" plus its bytes, which tokenizeSearchArg
 // reads back. ok is false when the command was refused (the tagged reply is already sent).
-func (s *session) readCommandLiterals(tag, arg string) (out string, ok bool, err error) {
+// A non-empty refuse is the answer given instead of a continuation, so the client never sends the
+// literal; one it sends without waiting is read as usual.
+func (s *session) readCommandLiterals(tag, arg, refuse string) (out string, ok bool, err error) {
 	total, limit := 0, maxCommandLiteralBytes
 	if s.principal.AccountID == 0 {
 		limit = maxPreAuthLiteralBytes
@@ -70,6 +72,9 @@ func (s *session) readCommandLiterals(tag, arg string) (out string, ok bool, err
 			return "", false, s.tagged(tag, "BAD literal too large")
 		}
 		if !nonSync {
+			if refuse != "" {
+				return "", false, s.tagged(tag, refuse)
+			}
 			if err := s.continuation(); err != nil {
 				return "", false, err
 			}

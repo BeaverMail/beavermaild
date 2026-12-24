@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Security (IMAP, RFC 8314 4.1): `LOGIN` with a literal on a connection without TLS is refused before the
+  server asks for the literal, so the password is not sent in clear.
 - Security (outbound DNS): MX, address and TXT (DKIM, DMARC, ARC, MTA-STS, ASN, DNSBL) lookups ask for
   the exact name, never with the `search` suffixes of `/etc/resolv.conf`. Where that domain has a
   wildcard, mail for a domain without MX, or that does not exist, went to its host. The relay name

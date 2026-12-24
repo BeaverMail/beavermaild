@@ -168,6 +168,18 @@ func TestIMAPLOGINRequiresTLS(t *testing.T) {
 	expectPrefix(t, read, "* OK")
 	send(t, conn, "a1 LOGIN alice@localhost beaver")
 	expectPrefix(t, read, "a1 NO TLS required")
+	// Refused before the literal is asked for, so the password is never sent (RFC 8314 4.1); one sent
+	// without waiting is consumed, not run as a command.
+	send(t, conn, "a2 LOGIN alice@localhost {6}")
+	expectPrefix(t, read, "a2 NO TLS required")
+	send(t, conn, "a3 LOGIN {15+}\r\nalice@localhost {6}")
+	expectPrefix(t, read, "a3 NO TLS required")
+	send(t, conn, "a4 LOGIN alice@localhost {6+}\r\nbeaver")
+	expectPrefix(t, read, "a4 NO TLS required")
+	send(t, conn, "a5 AUTHENTICATE PLAIN {6}")
+	expectPrefix(t, read, "a5 NO TLS required")
+	send(t, conn, "a6 NOOP")
+	expectPrefix(t, read, "a6 OK")
 }
 
 // A client that opens an implicit TLS connection and never sends a ClientHello is cut off by the

@@ -168,8 +168,13 @@ func (s *session) serveCommands(ctx context.Context) error {
 			continue
 		}
 		if !readsOwnLiterals(cmd) {
+			// RFC 8314 4.1: do not invite credentials in clear.
+			refuse := ""
+			if (cmd == "LOGIN" || cmd == "AUTHENTICATE") && s.tlsRequired && !s.secure {
+				refuse = "NO TLS required"
+			}
 			var ok bool
-			if arg, ok, err = s.readCommandLiterals(tag, arg); err != nil {
+			if arg, ok, err = s.readCommandLiterals(tag, arg, refuse); err != nil {
 				return err
 			} else if !ok {
 				continue

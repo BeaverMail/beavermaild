@@ -106,7 +106,7 @@ Either:
 
 Default **true** (RFC 8314 4: cleartext mail access is deprecated). On IMAP without TLS, CAPABILITY
 includes `LOGINDISABLED` and LOGIN/AUTHENTICATE are rejected until STARTTLS (or use `imap.tls_listen`),
-before the credentials are looked at. Set it `false` only for legacy clients on a trusted network; the
+before the credentials are looked at (a password sent as a literal is not asked for). Set it `false` only for legacy clients on a trusted network; the
 server then logs a warning at startup.
 
 **SMTP:** submission always requires TLS before AUTH/MAIL, whatever this flag says; port 25 never
