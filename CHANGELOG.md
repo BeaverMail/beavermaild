@@ -1,16 +1,39 @@
 # Changelog
 
-## Unreleased
+## 0.6.1
 
-- Fix (outbound queue): messages waiting for their retry, or held, took delivery slots at every pass, oldest
-  first. 16 of them (4 to one domain) stopped all newer outbound mail (to that domain) until they were
-  delivered, expired after 3 days, or were released; anyone with an account could cause it by writing to
-  servers that do not answer. They no longer take a slot. Affects 0.5.0 and 0.6.0: upgrading is recommended.
-- Fix (outbound queue): a message whose delivery ended while the worker was reading the queue went out a
-  second time (1 in 400 with 3400 messages queued; more often the longer the queue). Affects 0.6.0 too.
-- Fix (outbound queue): hold and cancel given while a message was being delivered were lost when that attempt
-  failed for now: the message went out at the next one, although the API had answered `ok`. Retry or hold
-  given as a delivery ended sent it twice. They now stand, and stop the recipients still to try.
+Fixes the outbound queue: any user with an account could stop all outbound mail for up to 3 days, and in
+some cases a message went out more than once. It also closes the way a tenant's relay had into the
+server's internal network. Upgrading is recommended to everyone on 0.5.0 or 0.6.0.
+
+**Check before upgrading:**
+
+- **Relay of a tenant** (`relay_host` of a domain outside the default tenant) on an internal address, or on
+  this server, is refused: its mail stays queued, with the reason in the log, and is returned when the
+  queue lifetime ends. `smtp.outbound_allow_private` allows it, for every tenant and for MX delivery too.
+  The global relay (`smtp.relay`) and the domains of the default tenant are unchanged.
+
+### Security
+
+- Security (outbound queue): messages waiting for their retry, or held, took delivery slots at every pass,
+  oldest first. 16 of them (4 to one domain) stopped all newer outbound mail (to that domain) until they
+  were delivered, expired after 3 days, or were released; anyone with an account could cause it by writing
+  to servers that do not answer. They no longer take a slot.
+- Security (outbound queue): a message that could not be read or signed was tried again at every pass, and
+  16 of them stopped all outbound mail in the same way. With DKIM on, messages made of a header only were
+  enough. Such a failure now waits for its retry time like any other, and a message with a header only is
+  signed and sent.
+- Security (outbound queue, multi-tenant): a domain's relay counts as one destination (4 slots of 16), and
+  a tenant other than the default one holds at most 8. One relay that never answered took all 16 and
+  stopped everyone's mail.
+- Security (SSRF, multi-tenant): the relay of a domain (`relay_host`), which a tenant admin sets, no longer
+  reaches loopback, private or other internal addresses, nor the public ones of the server itself. It could
+  use an internal mail server that trusts this host, and read what other internal services answer in the
+  delay notification. An address written as such gets `400`; a name that resolves to one is refused when
+  connecting.
+
+### Fixes
+
 - Fix (outbound queue): with a store that could not be written (disk full), a message went out again at every
   pass, one copy per second, and so did the notice of an expired one. The attempt is now stored before
   sending: nothing is sent when it cannot be. After a crash, a message that was being sent is tried again
@@ -18,21 +41,12 @@
 - Fix (restart): a stop sent a message again to recipients who already had it, when others of the same
   message were still being tried, or when the stop came before the server's final answer. Each outcome is
   now stored at once, and a server that has the message gets up to 5 s to answer.
-- Fix (outbound queue): a message that could not be read or signed was tried again at every pass, and 16 of
-  them stopped all outbound mail for up to 3 days. With DKIM on, anyone with an account could cause it with
-  messages made of a header only. Such a failure now waits for its retry time like any other, and a
-  message with a header only is signed and sent. Affects 0.6.0 too.
-- Fix (outbound queue): retry given while a message was being delivered is kept when that attempt fails.
-- Security (SSRF, multi-tenant): the relay of a domain (`relay_host`), which a tenant admin sets, no longer
-  reaches loopback, private or other internal addresses, nor the public ones of the server itself. It could
-  use an internal mail server that trusts this host, and read what other internal services answer in the
-  delay notification. An address written as such gets `400`; a name that resolves to one is refused when
-  connecting. **Check before upgrading**: a tenant other than the default one whose relay is internal, or on
-  this server, has its mail queued, with the reason in the log, and returned when the queue lifetime ends,
-  unless `smtp.outbound_allow_private` is on. The global relay and the default tenant are unchanged.
-- Security (outbound queue, multi-tenant): a domain's relay counts as one destination (4 slots of 16), and
-  a tenant other than the default one holds at most 8. One relay that never answered took all 16 and
-  stopped everyone's mail.
+- Fix (outbound queue): a message whose delivery ended while the worker was reading the queue went out a
+  second time: rare, more often the longer the queue.
+- Fix (outbound queue): hold and cancel given while a message was being delivered were lost when that attempt
+  failed for now: the message went out at the next one, although the API had answered `ok`. Retry or hold
+  given as a delivery ended sent it twice. They now stand, retry included, and hold and cancel stop the
+  recipients still to try.
 - Fix (delivery test): `POST /delivery/test` refuses the internal addresses MX delivery refuses.
 
 ## 0.6.0
