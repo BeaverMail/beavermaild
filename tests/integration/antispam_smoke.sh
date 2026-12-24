@@ -74,7 +74,7 @@ inbound, imap_port, email, password = sys.argv[1:5]
 gtube = "XJS*C4JDBQADN1.NSBN3*2IDNEN*GTUBE-STANDARD-ANTI-UBE-TEST-EMAIL*C.34X"
 
 def msg(subject, body):
-    return (f"From: Carol <carol@example.com>\r\nTo: {email}\r\nSubject: {subject}\r\n"
+    return (f"From: Carol <carol@localhost>\r\nTo: {email}\r\nSubject: {subject}\r\n"
             "Date: " + time.strftime("%a, %d %b %Y %H:%M:%S +0000", time.gmtime()) + "\r\n"
             f"Message-ID: <{subject}@example.com>\r\nMIME-Version: 1.0\r\n"
             "Content-Type: text/plain; charset=utf-8\r\n\r\n" + body + "\r\n")
@@ -82,14 +82,14 @@ def msg(subject, body):
 with smtplib.SMTP("127.0.0.1", int(inbound), timeout=30) as s:
     s.ehlo("mail.example.com")
     try:
-        s.sendmail("carol@example.com", [email], msg("gtube-smoke", gtube))
+        s.sendmail("carol@localhost", [email], msg("gtube-smoke", gtube))
         raise SystemExit("GTUBE message was accepted")
     except smtplib.SMTPDataError as e:
         if e.smtp_code != 550:
             raise SystemExit(f"GTUBE: want 550, got {e.smtp_code} {e.smtp_error!r}")
     print("ok gtube rejected")
     s.rset()
-    s.sendmail("carol@example.com", [email], msg("clean-smoke", "see you at noon"))
+    s.sendmail("carol@localhost", [email], msg("clean-smoke", "see you at noon"))
 print("ok clean accepted")
 
 time.sleep(0.5)
