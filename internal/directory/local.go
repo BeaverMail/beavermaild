@@ -40,6 +40,8 @@ type Local struct {
 	daccReady atomic.Bool // domain → account index backfilled (see ensureDomainAccountIndex)
 	canonMu   sync.Mutex  // one EnsureCanonicalNames at a time
 	canonDone atomic.Bool // stored names already in canonical form (see EnsureCanonicalNames)
+
+	serverHost func(host string) bool // names of the server itself (see SetServerHostFunc)
 }
 
 // NewLocal returns a directory over store.
@@ -51,6 +53,10 @@ func NewLocal(store storage.Store) *Local {
 func (d *Local) SetDataDir(dir string) {
 	d.dataDir = strings.TrimSpace(dir)
 }
+
+// SetServerHostFunc sets the check for the server's own mail hostnames: only a domain of the default
+// tenant may bring its own certificate for one of them.
+func (d *Local) SetServerHostFunc(f func(host string) bool) { d.serverHost = f }
 
 // DataDir returns the configured data root (may be empty).
 func (d *Local) DataDir() string { return d.dataDir }

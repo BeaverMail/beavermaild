@@ -10,6 +10,7 @@ import (
 	"net"
 	"os"
 	"strings"
+	"time"
 )
 
 // Certs holds a loaded server certificate and shared tls.Config.
@@ -141,11 +142,21 @@ func CheckServerCert(cert *tls.Certificate) error {
 	return nil
 }
 
-// CheckKeyPair parses a PEM certificate and key pair and checks it with CheckServerCert.
-func CheckKeyPair(certPEM, keyPEM []byte) error {
+// CheckKeyPair parses a PEM certificate and key pair and checks it with CheckServerCert; it must also
+// be unexpired and valid for host, or every client would refuse it (RFC 8314 4.4).
+func CheckKeyPair(certPEM, keyPEM []byte, host string) error {
 	cert, err := tls.X509KeyPair(certPEM, keyPEM)
 	if err != nil {
 		return fmt.Errorf("tlsload: certificate and key: %w", err)
 	}
-	return CheckServerCert(&cert)
+	if err := CheckServerCert(&cert); err != nil {
+		return err
+	}
+	if time.Now().After(cert.Leaf.NotAfter) {
+		return fmt.Errorf("tlsload: certificate expired on %s", cert.Leaf.NotAfter.UTC().Format(time.DateOnly))
+	}
+	if err := cert.Leaf.VerifyHostname(host); err != nil {
+		return fmt.Errorf("tlsload: %w", err)
+	}
+	return nil
 }

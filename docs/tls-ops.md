@@ -21,9 +21,30 @@ STARTTLS and implicit TLS listeners are always available: without `tls.cert_file
 
 Certificate choice per connection (by SNI): per-domain custom PEM → issued ACME cert → `tls.cert_file` → self-signed.
 
+A domain's certificate is served to every client of its mail hostname, so who may bring one is limited:
+
+- **Names of the server** (`tls.acme_hosts` and the names `tls.cert_file` covers, wildcards included, while
+  it is not expired; for new requests also `smtp.hostname`): only domains of the default tenant, the
+  operator's. A certificate already stored by another tenant for one of them is no longer served.
+- **Names under a hosted domain** (`mail.example.org` when `example.org` is hosted here): only the tenant
+  of that domain, even if others share the name.
+- **Any other name**: refused if a domain of another tenant uses it.
+
+A certificate already in place is never displaced by another tenant's; if two are stored, the oldest
+domain's is served. The default tenant may bring the certificate of any name that has none yet.
+
+Any number of domains may share a mail hostname with `ssl_mode: none`. The API answers `409`, and a stored
+certificate that is not served is logged (`domain certificate not used`). The first tenant to ask for a free
+name that is under no hosted domain gets it, even if it is not its own: the administrator frees it by
+changing that domain.
+
 Server certificates must use an ECDSA key or an RSA key of at least 2048 bits and must not be signed
 with SHA-1 or MD5 (RFC 9325 4.5): a `tls.cert_file` that fails this stops startup, a per-domain PEM is
-refused when uploaded (`400`) and skipped with a warning if already on disk.
+refused when uploaded (`400`) and skipped with a warning if already on disk. An uploaded PEM must also be
+unexpired and valid for the domain's `mail_hostname`, and so must the stored one when the hostname changes.
+
+At startup and once a day the server logs a warning for every certificate it serves that has expired or
+expires within 14 days (the last third of its life, if shorter). For an ACME one it means renewal is failing.
 
 ### Protocol settings (RFC 9325)
 

@@ -73,9 +73,10 @@ func TestWithALPN(t *testing.T) {
 // RFC 9325 4.5: no RSA key under 2048 bits, no SHA-1 signature, for server certificates.
 func TestCheckServerCert(t *testing.T) {
 	t.Parallel()
+	notAfter := time.Now().Add(time.Hour)
 	mk := func(key any, pub any, alg x509.SignatureAlgorithm) (certPEM, keyPEM []byte) {
-		tmpl := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "mail.example.com"},
-			NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour), SignatureAlgorithm: alg}
+		tmpl := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "mail.example.com"}, DNSNames: []string{"mail.example.com"},
+			NotBefore: time.Now().Add(-2 * time.Hour), NotAfter: notAfter, SignatureAlgorithm: alg}
 		der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, pub, key)
 		if err != nil {
 			t.Skipf("cannot build the test certificate: %v", err)
@@ -87,24 +88,32 @@ func TestCheckServerCert(t *testing.T) {
 		return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: k})
 	}
 	ec, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if c, k := mk(ec, &ec.PublicKey, x509.ECDSAWithSHA256); tlsload.CheckKeyPair(c, k) != nil {
+	if c, k := mk(ec, &ec.PublicKey, x509.ECDSAWithSHA256); tlsload.CheckKeyPair(c, k, "mail.example.com") != nil {
 		t.Fatal("ECDSA P-256 SHA-256 refused")
 	}
+	if c, k := mk(ec, &ec.PublicKey, x509.ECDSAWithSHA256); tlsload.CheckKeyPair(c, k, "mail.example.org") == nil {
+		t.Fatal("certificate for another name accepted")
+	}
+	notAfter = time.Now().Add(-time.Hour)
+	if c, k := mk(ec, &ec.PublicKey, x509.ECDSAWithSHA256); tlsload.CheckKeyPair(c, k, "mail.example.com") == nil {
+		t.Fatal("expired certificate accepted")
+	}
+	notAfter = time.Now().Add(time.Hour)
 	rsa2048, _ := rsa.GenerateKey(rand.Reader, 2048)
-	if c, k := mk(rsa2048, &rsa2048.PublicKey, x509.SHA256WithRSA); tlsload.CheckKeyPair(c, k) != nil {
+	if c, k := mk(rsa2048, &rsa2048.PublicKey, x509.SHA256WithRSA); tlsload.CheckKeyPair(c, k, "mail.example.com") != nil {
 		t.Fatal("RSA 2048 refused")
 	}
-	if c, k := mk(rsa2048, &rsa2048.PublicKey, x509.SHA1WithRSA); tlsload.CheckKeyPair(c, k) == nil {
+	if c, k := mk(rsa2048, &rsa2048.PublicKey, x509.SHA1WithRSA); tlsload.CheckKeyPair(c, k, "mail.example.com") == nil {
 		t.Fatal("SHA-1 signature accepted")
 	}
 	rsa1024, err := rsa.GenerateKey(rand.Reader, 1024)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c, k := mk(rsa1024, &rsa1024.PublicKey, x509.SHA256WithRSA); tlsload.CheckKeyPair(c, k) == nil {
+	if c, k := mk(rsa1024, &rsa1024.PublicKey, x509.SHA256WithRSA); tlsload.CheckKeyPair(c, k, "mail.example.com") == nil {
 		t.Fatal("RSA 1024 accepted")
 	}
-	if tlsload.CheckKeyPair([]byte("junk"), []byte("junk")) == nil {
+	if tlsload.CheckKeyPair([]byte("junk"), []byte("junk"), "mail.example.com") == nil {
 		t.Fatal("unparsable pair accepted")
 	}
 }

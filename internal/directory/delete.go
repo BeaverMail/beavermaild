@@ -49,7 +49,9 @@ func (d *Local) DeleteDomain(ctx context.Context, name string, blobs *blob.FS) (
 		return DeleteDomainResult{}, err
 	}
 	if dom.MailHostname != "" {
-		_ = batch.Delete(storage.SubspaceLookup, storage.BatchSuffix(0, 0, []byte("mhost/"+dom.MailHostname)))
+		if err := d.releaseMailHost(ctx, batch, dom.MailHostname, dom.ID); err != nil {
+			return DeleteDomainResult{}, err
+		}
 	}
 	if err := d.deleteDomainAliases(ctx, batch, dom.ID); err != nil {
 		return DeleteDomainResult{}, err

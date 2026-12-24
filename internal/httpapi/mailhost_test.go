@@ -1,0 +1,127 @@
+package httpapi_test
+
+import (
+	"context"
+	"crypto/tls"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/BeaverMail/beavermaild/internal/directory"
+	"github.com/BeaverMail/beavermaild/internal/domaintls"
+	"github.com/BeaverMail/beavermaild/internal/httpapi"
+	"github.com/BeaverMail/beavermaild/internal/security"
+	"github.com/BeaverMail/beavermaild/internal/storage/blob"
+	"github.com/BeaverMail/beavermaild/internal/storage/sqlite"
+	"github.com/BeaverMail/beavermaild/internal/tlsload/tlstest"
+)
+
+// A tenant admin cannot take a mail hostname of the server for its own certificate.
+func TestTenantAdminCannotTakeServerHostname(t *testing.T) {
+	t.Parallel()
+	srv, dir := newTestAPI(t)
+	dir.SetServerHostFunc(func(h string) bool { return h == "mail.provider.example" })
+	ctx := context.Background()
+	tenant, err := dir.CreateTenant(ctx, "Other", "", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dom, err := dir.CreateDomain(ctx, tenant.ID, "other.test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := dir.CreateAccountRole(ctx, dom.ID, "ta", "secret", directory.RoleTenantAdmin); err != nil {
+		t.Fatal(err)
+	}
+	tok := login(t, srv, "ta@other.test", "secret")
+	call := func(method, path string, body map[string]any) int {
+		b, _ := json.Marshal(body)
+		res := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(res, authedJSON(t, method, path, tok, b))
+		return res.Code
+	}
+	if code := call(http.MethodPost, "/api/v1/domains", map[string]any{"name": "new.test", "mail_hostname": "mail.provider.example", "ssl_mode": "acme"}); code != http.StatusConflict {
+		t.Fatalf("create: %d", code)
+	}
+	if _, err := dir.LookupDomain(ctx, "new.test"); err == nil {
+		t.Fatal("refused domain left behind")
+	}
+	if code := call(http.MethodPatch, "/api/v1/domains/other.test", map[string]any{"mail_hostname": "mail.provider.example", "ssl_mode": "acme"}); code != http.StatusConflict {
+		t.Fatalf("patch: %d", code)
+	}
+	if code := call(http.MethodPatch, "/api/v1/domains/other.test", map[string]any{"mail_hostname": "mail.provider.example"}); code != http.StatusOK {
+		t.Fatalf("shared without a certificate: %d", code)
+	}
+}
+
+// The certificate of a deleted domain, or of a deleted tenant's domains, is no longer served.
+func TestDeleteStopsServingCertificate(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	store, err := sqlite.Open(ctx, "file:"+t.TempDir()+"/store.sqlite")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	dataDir := t.TempDir()
+	dir := directory.NewLocal(store)
+	dir.SetDataDir(dataDir)
+	dom, _, err := dir.EnsureDomain(ctx, directory.DefaultTenantID, "api.test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := dir.CreateAccountRole(ctx, dom.ID, "admin", "secret", directory.RoleAdmin); err != nil {
+		t.Fatal(err)
+	}
+	tenant, err := dir.CreateTenant(ctx, "Other", "", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"one.example", "two.example"} {
+		c, k := tlstest.WritePEM(t, t.TempDir(), []string{"mail." + name})
+		certPEM, _ := os.ReadFile(c)
+		keyPEM, _ := os.ReadFile(k)
+		if _, err := dir.CreateDomainWithOpts(ctx, tenant.ID, name, directory.DomainCreateOpts{
+			MailHostname: "mail." + name, SSLMode: "custom", CertPEM: string(certPEM), KeyPEM: string(keyPEM),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	certs, err := domaintls.New(dir, dataDir, domaintls.Options{ACMECacheDir: filepath.Join(dataDir, "acme")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv, err := httpapi.New(httpapi.Options{
+		Listen: "127.0.0.1:0", Dir: dir, AuthKey: "0123456789abcdef0123456789abcdef", AuthGate: security.NopGate{},
+		Blobs: blob.NewFS(filepath.Join(t.TempDir(), "blobs")), DomainTLS: certs,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	served := func(host string) bool {
+		c, err := certs.TLSConfig().GetCertificate(&tls.ClientHelloInfo{ServerName: host})
+		return err == nil && c.Leaf.VerifyHostname(host) == nil
+	}
+	tok := login(t, srv, "admin@api.test", "secret")
+	for _, step := range []struct{ host, path, confirm string }{
+		{"mail.one.example", "/api/v1/domains/one.example", "one.example"},
+		{"mail.two.example", fmt.Sprintf("/api/v1/tenants/%d", tenant.ID), "Other"},
+	} {
+		if !served(step.host) {
+			t.Fatalf("%s: not served before the delete", step.host)
+		}
+		b, _ := json.Marshal(map[string]any{"confirm": step.confirm})
+		res := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(res, authedJSON(t, http.MethodDelete, step.path, tok, b))
+		if res.Code != http.StatusOK {
+			t.Fatalf("%s: %d %s", step.path, res.Code, res.Body.String())
+		}
+		if served(step.host) {
+			t.Fatalf("%s: still served after the delete", step.host)
+		}
+	}
+}

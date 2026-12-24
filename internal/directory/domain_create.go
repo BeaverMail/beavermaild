@@ -2,6 +2,7 @@ package directory
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -29,6 +30,9 @@ type DomainCreateOpts struct {
 	RelayPassword   string
 	RelayStartTLS   bool
 }
+
+// ErrMailHostTaken refuses a domain certificate for a mail hostname of the server or another tenant.
+var ErrMailHostTaken = errors.New("directory: mail_hostname belongs to the server or to another customer: use ssl_mode none, or another hostname")
 
 // DomainStats is list-view aggregates for one domain.
 type DomainStats struct {
@@ -83,11 +87,32 @@ func (d *Local) applyDomainOpts(ctx context.Context, dom *storage.Domain, opts D
 	if mode != storage.DomainSSLNone && mailHost == "" {
 		return fmt.Errorf("directory: mail_hostname required when ssl_mode is %s", mode)
 	}
+	// Only a new claim is checked: a domain that already has the name must be able to renew.
+	if mode != storage.DomainSSLNone && (mailHost != prevHost || !ownCert(*dom)) {
+		if err := d.checkCertHost(ctx, *dom, mailHost); err != nil {
+			return err
+		}
+	}
 	// Before anything is written: a pair that does not parse, or a key or signature RFC 9325 4.5
 	// forbids, used to be stored and then skipped in silence at load.
-	if mode == storage.DomainSSLCustom && strings.TrimSpace(opts.CertPEM) != "" && strings.TrimSpace(opts.KeyPEM) != "" {
-		if err := tlsload.CheckKeyPair([]byte(opts.CertPEM), []byte(opts.KeyPEM)); err != nil {
-			return fmt.Errorf("directory: custom certificate: %w", err)
+	if mode == storage.DomainSSLCustom {
+		certPEM, keyPEM := []byte(opts.CertPEM), []byte(opts.KeyPEM)
+		check := strings.TrimSpace(opts.CertPEM) != "" && strings.TrimSpace(opts.KeyPEM) != ""
+		if !check && update && (mailHost != prevHost || dom.SSLMode != mode) && DomainTLSFilesPresent(d.dataDir, dom.ID) {
+			// The stored pair is put to a new use: it must fit the new name too.
+			var err error
+			if certPEM, err = os.ReadFile(DomainTLSCertPath(d.dataDir, dom.ID)); err != nil {
+				return fmt.Errorf("directory: stored certificate: %w", err)
+			}
+			if keyPEM, err = os.ReadFile(DomainTLSKeyPath(d.dataDir, dom.ID)); err != nil {
+				return fmt.Errorf("directory: stored certificate: %w", err)
+			}
+			check = true
+		}
+		if check {
+			if err := tlsload.CheckKeyPair(certPEM, keyPEM, mailHost); err != nil {
+				return fmt.Errorf("directory: custom certificate: %w", err)
+			}
 		}
 	}
 	if update {
@@ -150,20 +175,78 @@ func (d *Local) applyDomainOpts(ctx context.Context, dom *storage.Domain, opts D
 	if err := d.putDomain(batch, *dom); err != nil {
 		return err
 	}
-	if update && prevHost != "" && prevHost != mailHost {
-		_ = batch.Delete(storage.SubspaceLookup, storage.BatchSuffix(0, 0, []byte("mhost/"+prevHost)))
+	if prevHost != "" && prevHost != mailHost {
+		if err := d.releaseMailHost(ctx, batch, prevHost, dom.ID); err != nil {
+			return err
+		}
 	}
 	if mailHost != "" {
 		if err := d.putLookup(batch, "mhost", mailHost, dom.ID); err != nil {
 			return err
 		}
-	} else if update && prevHost != "" {
-		_ = batch.Delete(storage.SubspaceLookup, storage.BatchSuffix(0, 0, []byte("mhost/"+prevHost)))
 	}
 	return d.store.Commit(ctx, batch)
 }
 
-// LookupDomainByMailHost finds a domain by TLS/mail hostname.
+// ownCert reports whether dom brings its own certificate for its mail hostname.
+func ownCert(dom storage.Domain) bool {
+	return dom.SSLMode == storage.DomainSSLCustom || dom.SSLMode == storage.DomainSSLACME
+}
+
+// checkCertHost refuses a certificate of dom for a mail hostname of the server or of another tenant:
+// it would be served to their clients too. A name under a hosted domain belongs to that domain's
+// tenant, whoever else shares it; any other name to the tenant using it. The default tenant (the
+// operator's) is stopped only by a certificate already there.
+func (d *Local) checkCertHost(ctx context.Context, dom storage.Domain, host string) error {
+	operator := dom.TenantID == DefaultTenantID
+	if !operator && d.serverHost != nil && d.serverHost(host) {
+		return ErrMailHostTaken
+	}
+	if len(host) > 253 {
+		return fmt.Errorf("directory: mail_hostname too long") // before a lookup per label
+	}
+	own, foreign := operator, false
+	for name := host; name != "" && !own; _, name, _ = strings.Cut(name, ".") {
+		parent, err := d.LookupDomain(ctx, name)
+		if errors.Is(err, ErrNotFound) {
+			continue
+		} else if err != nil {
+			return err
+		}
+		own = parent.TenantID == dom.TenantID
+		foreign = true
+	}
+	if foreign && !own {
+		return ErrMailHostTaken
+	}
+	domains, err := d.ListDomains(ctx)
+	if err != nil {
+		return err
+	}
+	for _, other := range domains {
+		if other.TenantID != dom.TenantID && other.MailHostname == host && (!own || ownCert(other)) {
+			return ErrMailHostTaken
+		}
+	}
+	return nil
+}
+
+// releaseMailHost drops domain id from the index of mail hostname host, handing the entry to another
+// domain that has the same hostname, if any.
+func (d *Local) releaseMailHost(ctx context.Context, batch *storage.Batch, host string, id uint32) error {
+	domains, err := d.ListDomains(ctx)
+	if err != nil {
+		return err
+	}
+	for _, other := range domains {
+		if other.ID != id && other.MailHostname == host {
+			return d.putLookup(batch, "mhost", host, other.ID)
+		}
+	}
+	return batch.Delete(storage.SubspaceLookup, storage.BatchSuffix(0, 0, []byte("mhost/"+host)))
+}
+
+// LookupDomainByMailHost finds a domain by TLS/mail hostname; with several, any one of them.
 func (d *Local) LookupDomainByMailHost(ctx context.Context, host string) (storage.Domain, error) {
 	host = normalizeDomain(host)
 	if host == "" {

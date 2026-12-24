@@ -150,7 +150,7 @@ func (s *Server) handleCreateDomain(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusConflict, "domain already exists")
 			return
 		}
-		writeError(w, http.StatusBadRequest, err.Error())
+		writeDomainOptsError(w, err)
 		return
 	}
 	s.syncDomainRuntime(dom)
@@ -280,7 +280,7 @@ func (s *Server) handlePatchDomain(w http.ResponseWriter, r *http.Request) {
 	setIf(&opts.RelayStartTLS, req.RelayStartTLS)
 	updated, err := s.dir.UpdateDomainWithOpts(r.Context(), domainName, opts)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+		writeDomainOptsError(w, err)
 		return
 	}
 	if req.LoginDisabled != nil {
@@ -293,6 +293,15 @@ func (s *Server) handlePatchDomain(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, s.domainToDTO(r.Context(), updated))
 }
 
+// writeDomainOptsError answers 409 for a mail hostname that belongs to someone else, 400 otherwise.
+func writeDomainOptsError(w http.ResponseWriter, err error) {
+	code := http.StatusBadRequest
+	if errors.Is(err, directory.ErrMailHostTaken) {
+		code = http.StatusConflict
+	}
+	writeError(w, code, err.Error())
+}
+
 func (s *Server) syncDomainRuntime(dom storage.Domain) {
 	if s.dkim != nil {
 		if dom.DKIMEnabled && dom.DKIMSelector != "" && s.dir.DataDir() != "" {
@@ -301,8 +310,14 @@ func (s *Server) syncDomainRuntime(dom storage.Domain) {
 			s.dkim.Set(dom.Name, nil)
 		}
 	}
+	s.reloadDomainTLS()
+}
+
+func (s *Server) reloadDomainTLS() {
 	if s.domainTLS != nil {
-		_ = s.domainTLS.Reload(context.Background())
+		if err := s.domainTLS.Reload(context.Background()); err != nil {
+			s.log.Warn("tls: domain certificates not reloaded", "err", err)
+		}
 	}
 }
 
@@ -354,6 +369,7 @@ func (s *Server) handleDeleteDomain(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "delete domain failed")
 		return
 	}
+	s.reloadDomainTLS()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"name":             res.Domain.Name,
 		"accounts_deleted": res.AccountsDeleted,
@@ -768,6 +784,7 @@ func (s *Server) handleDeleteTenant(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "delete tenant failed")
 		return
 	}
+	s.reloadDomainTLS()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"id":               res.Tenant.ID,
 		"name":             res.Tenant.Name,

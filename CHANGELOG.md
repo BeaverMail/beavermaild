@@ -2,8 +2,20 @@
 
 ## Unreleased
 
+- Security (TLS, multi-tenant): a tenant admin could give a domain the server's own mail hostname, or
+  another tenant's, with a certificate of its own, which was then served to everyone: all mail clients
+  refused the connection. `ssl_mode` `custom` and `acme` now get `409` for
+  such a name; a name under a hosted domain belongs to that domain's tenant. **Note**: a
+  certificate already stored that way by a tenant other than the default one is no longer served (a
+  warning names it). Sharing a hostname with `ssl_mode: none` works as before.
+- Security (ACME, multi-tenant): a domain set to another tenant's mail hostname stopped the renewal of
+  its certificate, and leaving the name did not restore it.
 - Security (IMAP, RFC 8314 4.1): `LOGIN` with a literal on a connection without TLS is refused before the
   server asks for the literal, so the password is not sent in clear.
+- TLS certificates (RFC 8314 4.4): the API refuses a certificate that is expired or not valid for
+  `mail_hostname`, and the server logs, at startup and daily, those expired or about to expire.
+- Fix (ACME): a `tls.acme_hosts` name written with non-ASCII letters gets its certificate.
+- Fix: the certificate of a deleted domain is no longer served until the next change or restart.
 - Security (outbound DNS): MX, address and TXT (DKIM, DMARC, ARC, MTA-STS, ASN, DNSBL) lookups ask for
   the exact name, never with the `search` suffixes of `/etc/resolv.conf`. Where that domain has a
   wildcard, mail for a domain without MX, or that does not exist, went to its host. The relay name
