@@ -4,10 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"strings"
 
 	"github.com/BeaverMail/beavermaild/internal/dkimout"
+	"github.com/BeaverMail/beavermaild/internal/security"
 	"github.com/BeaverMail/beavermaild/internal/storage"
 	"github.com/BeaverMail/beavermaild/internal/tlsload"
 )
@@ -71,6 +73,45 @@ func (d *Local) UpdateDomainWithOpts(ctx context.Context, name string, opts Doma
 	return dom, nil
 }
 
+// applyRelay sets the relay of a domain. The stored password, which nobody can read back, stays with the host
+// it was given for: sent to another one, it would be disclosed to whoever chose that host.
+func applyRelay(dom *storage.Domain, opts DomainCreateOpts, update bool) error {
+	prev := *dom
+	dom.RelayHost, dom.RelayUser = strings.TrimSpace(opts.RelayHost), strings.TrimSpace(opts.RelayUser)
+	dom.RelayStartTLS = opts.RelayStartTLS
+	moved := !strings.EqualFold(relayName(prev.RelayHost), relayName(dom.RelayHost))
+	if !update || opts.RelayPassword != "" || moved {
+		dom.RelayPassword = opts.RelayPassword
+	}
+	if dom.RelayHost == "" {
+		dom.RelayUser, dom.RelayPassword = "", "" // they go with the relay
+		return nil
+	}
+	if update && moved && prev.RelayPassword != "" && opts.RelayPassword == "" && dom.RelayUser != "" {
+		return errors.New("directory: a new relay_host needs relay_password again: the stored one is for the previous host")
+	}
+	// Only a change is checked: an old value must not block the other settings.
+	if update && dom.RelayHost == prev.RelayHost && dom.RelayUser == prev.RelayUser && dom.RelayPassword == prev.RelayPassword &&
+		dom.RelayStartTLS == prev.RelayStartTLS {
+		return nil
+	}
+	if dom.RelayUser != "" && dom.RelayPassword == "" {
+		return errors.New("directory: relay_user needs relay_password: without it no login is tried, and the relay may return the mail")
+	}
+	if err := security.CheckRelay(dom.RelayHost, dom.RelayStartTLS, dom.RelayUser != "" && dom.RelayPassword != ""); err != nil {
+		return fmt.Errorf("directory: %w", err)
+	}
+	return nil
+}
+
+// relayName is the host of a relay, or the whole value when it is not host:port.
+func relayName(addr string) string {
+	if host, _, err := net.SplitHostPort(addr); err == nil {
+		return host
+	}
+	return addr
+}
+
 func (d *Local) applyDomainOpts(ctx context.Context, dom *storage.Domain, opts DomainCreateOpts, update bool) error {
 	mode := strings.ToLower(strings.TrimSpace(opts.SSLMode))
 	if mode == "" {
@@ -127,11 +168,8 @@ func (d *Local) applyDomainOpts(ctx context.Context, dom *storage.Domain, opts D
 	dom.SendWindow = strings.TrimSpace(opts.SendWindow)
 	dom.StorageBytes = opts.StorageBytes
 	dom.Messages = opts.Messages
-	dom.RelayHost = strings.TrimSpace(opts.RelayHost)
-	dom.RelayUser = strings.TrimSpace(opts.RelayUser)
-	dom.RelayStartTLS = opts.RelayStartTLS
-	if !update || opts.RelayPassword != "" || dom.RelayHost == "" {
-		dom.RelayPassword = opts.RelayPassword
+	if err := applyRelay(dom, opts, update); err != nil {
+		return err
 	}
 	dom.DKIMEnabled = opts.DKIMEnabled
 

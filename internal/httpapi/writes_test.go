@@ -871,7 +871,7 @@ func TestPatchDomainPartial(t *testing.T) {
 		return res.Code, out
 	}
 	code, _ := do(http.MethodPost, "/api/v1/domains", `{"name":"part.example","mail_hostname":"mail.part.example",`+
-		`"catch_all":"info","antispam":true,"storage_bytes":1000,"relay_host":"relay.example:587","relay_user":"u","relay_password":"p"}`)
+		`"catch_all":"info","antispam":true,"storage_bytes":1000,"relay_host":"relay.example:587","relay_user":"u","relay_password":"p","relay_starttls":true}`)
 	if code != http.StatusCreated {
 		t.Fatalf("create %d", code)
 	}

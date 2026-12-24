@@ -4,6 +4,7 @@ package httpapi
 import (
 	"context"
 	"errors"
+	"net"
 	"net/http"
 	"strconv"
 	"strings"
@@ -128,8 +129,8 @@ func (s *Server) handleCreateDomain(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusForbidden, "forbidden")
 		return
 	}
-	if s.relayRefused(tenantID, req.RelayHost) {
-		writeError(w, http.StatusBadRequest, errInternalRelay)
+	if why := s.relayRefused(tenantID, req.RelayHost); why != "" {
+		writeError(w, http.StatusBadRequest, why)
 		return
 	}
 	opts := directory.DomainCreateOpts{
@@ -255,9 +256,11 @@ func (s *Server) handlePatchDomain(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// Only a change is refused: the panel sends every field, and an old value must not block the others.
-	if req.RelayHost != nil && strings.TrimSpace(*req.RelayHost) != dom.RelayHost && s.relayRefused(dom.TenantID, *req.RelayHost) {
-		writeError(w, http.StatusBadRequest, errInternalRelay)
-		return
+	if req.RelayHost != nil && strings.TrimSpace(*req.RelayHost) != dom.RelayHost {
+		if why := s.relayRefused(dom.TenantID, *req.RelayHost); why != "" {
+			writeError(w, http.StatusBadRequest, why)
+			return
+		}
 	}
 	opts := directory.DomainCreateOpts{
 		CatchAllLocal:   dom.CatchAllLocal,
@@ -303,14 +306,20 @@ func (s *Server) handlePatchDomain(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, s.domainToDTO(r.Context(), updated))
 }
 
-const errInternalRelay = "relay_host is on an internal network: not allowed for this domain"
-
-// relayRefused reports a relay_host written as an internal address, which delivery would refuse too
-// (see remoteDeliverer).
-func (s *Server) relayRefused(tenantID uint32, relay string) bool {
+// relayRefused tells why a tenant may not use a relay_host that delivery would refuse too (see
+// remoteDeliverer): one written as an internal address, or a short name. "" when it may.
+func (s *Server) relayRefused(tenantID uint32, relay string) string {
 	relay = strings.TrimSpace(relay)
-	allowed := tenantID == directory.DefaultTenantID || s.remote != nil && !s.remote.MXOptions.RejectPrivate
-	return relay != "" && !allowed && security.IsInternalAddr(relay)
+	if relay == "" || tenantID == directory.DefaultTenantID || s.remote != nil && !s.remote.MXOptions.RejectPrivate {
+		return ""
+	}
+	if security.IsInternalAddr(relay) {
+		return "relay_host is on an internal network: not allowed for this domain"
+	}
+	if host, _, err := net.SplitHostPort(relay); err == nil && !strings.ContainsAny(strings.TrimSuffix(host, "."), ".:") {
+		return "relay_host must be a full name, such as smtp.example.com:587"
+	}
+	return ""
 }
 
 // writeDomainOptsError answers 409 for a mail hostname that belongs to someone else, 400 otherwise.

@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/BeaverMail/beavermaild/internal/directory"
@@ -154,6 +155,9 @@ func TestTenantAdminCannotRelayToInternalNetwork(t *testing.T) {
 	}{
 		{ta, http.MethodPost, "/api/v1/domains", map[string]any{"name": "new.test", "mail_hostname": "mail.new.test", "relay_host": "10.0.0.5:25"}, http.StatusBadRequest},
 		{ta, http.MethodPatch, "/api/v1/domains/other.test", map[string]any{"relay_host": " localhost:25 "}, http.StatusBadRequest},
+		{ta, http.MethodPatch, "/api/v1/domains/other.test", map[string]any{"relay_host": "[fe80::1%eth0]:25"}, http.StatusBadRequest},
+		{ta, http.MethodPatch, "/api/v1/domains/other.test", map[string]any{"relay_host": "relay:25"}, http.StatusBadRequest}, // the search list would complete it
+		{admin, http.MethodPatch, "/api/v1/domains/api.test", map[string]any{"relay_host": "relay:25"}, http.StatusOK},
 		{ta, http.MethodPatch, "/api/v1/domains/other.test", map[string]any{"relay_host": "smtp.example.com:587"}, http.StatusOK},
 		{ta, http.MethodPatch, "/api/v1/domains/other.test", map[string]any{"relay_host": ""}, http.StatusOK},
 		{ta, http.MethodPatch, "/api/v1/domains/old.test", map[string]any{"relay_host": "10.0.0.5:25", "antispam": true}, http.StatusOK},
@@ -165,5 +169,48 @@ func TestTenantAdminCannotRelayToInternalNetwork(t *testing.T) {
 		if res.Code != c.want {
 			t.Errorf("%s %s %v: %d %s, want %d", c.method, c.path, c.body, res.Code, res.Body.String(), c.want)
 		}
+	}
+}
+
+// Nobody can read the stored relay password: sent to a new host, it would reach whoever runs that host.
+func TestRelayPasswordStaysWithItsHost(t *testing.T) {
+	t.Parallel()
+	srv, dir := newTestAPI(t)
+	tok := login(t, srv, "admin@api.test", "secret")
+	for _, c := range []struct {
+		body           map[string]any
+		want           int
+		host, password string // stored after it
+	}{
+		{map[string]any{"relay_host": "smtp.example.com:587", "relay_user": "u", "relay_password": "p1", "relay_starttls": true}, 200, "smtp.example.com:587", "p1"},
+		{map[string]any{"relay_host": "smtp.example.org:587"}, 400, "smtp.example.com:587", "p1"},
+		{map[string]any{"relay_host": "smtp.example.org:587", "relay_password": ""}, 400, "smtp.example.com:587", "p1"},
+		{map[string]any{"relay_host": "SMTP.example.com:465", "relay_user": "u2"}, 200, "SMTP.example.com:465", "p1"}, // same host
+		{map[string]any{"relay_host": "smtp.example.com:587", "relay_starttls": false}, 400, "SMTP.example.com:465", "p1"},
+		{map[string]any{"relay_host": "smtp.example.org"}, 400, "SMTP.example.com:465", "p1"},
+		{map[string]any{"relay_host": "smtp.example.org:587", "relay_password": "p2"}, 200, "smtp.example.org:587", "p2"},
+		// Without a user the password is dropped: no later change can send it.
+		{map[string]any{"relay_host": "smtp.example.net:587", "relay_user": ""}, 200, "smtp.example.net:587", ""},
+		{map[string]any{"relay_user": "u", "relay_password": "p3"}, 200, "smtp.example.net:587", "p3"},
+		{map[string]any{"relay_host": ""}, 200, "", ""},
+		{map[string]any{"relay_host": "smtp.example.org:587", "relay_user": "u"}, 400, "", ""}, // no login would be tried
+		{map[string]any{"relay_host": "smtp.example.org:587"}, 200, "smtp.example.org:587", ""},
+	} {
+		b, _ := json.Marshal(c.body)
+		res := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(res, authedJSON(t, http.MethodPatch, "/api/v1/domains/api.test", tok, b))
+		dom, err := dir.LookupDomain(context.Background(), "api.test")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.Code != c.want || dom.RelayHost != c.host || dom.RelayPassword != c.password {
+			t.Errorf("%v: %d %s, stored %q %q; want %d, %q %q", c.body, res.Code, res.Body, dom.RelayHost, dom.RelayPassword, c.want, c.host, c.password)
+		}
+	}
+	// Off is said, not left out: the panel took a missing value for on, and turned it on at the next save.
+	res := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(res, authedJSON(t, http.MethodPatch, "/api/v1/domains/api.test", tok, []byte(`{"relay_starttls":false}`)))
+	if !strings.Contains(res.Body.String(), `"relay_starttls":false`) {
+		t.Errorf("relay_starttls off is not in the answer: %s", res.Body)
 	}
 }

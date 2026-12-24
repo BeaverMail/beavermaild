@@ -244,7 +244,7 @@ type domainDTO struct {
 	MessagesQuota uint32 `json:"messages_quota,omitempty"`
 	RelayHost     string `json:"relay_host,omitempty"`
 	RelayUser     string `json:"relay_user,omitempty"`
-	RelayStartTLS bool   `json:"relay_starttls,omitempty"`
+	RelayStartTLS bool   `json:"relay_starttls"`
 	AccountCount  int    `json:"account_count"`
 	StorageUsed   uint64 `json:"storage_used"`
 	SSLActive     bool   `json:"ssl_active"`
