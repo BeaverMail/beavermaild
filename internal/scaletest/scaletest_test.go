@@ -43,8 +43,12 @@ func TestLinear(t *testing.T) {
 	if Linear(r, 200000, linear); r.failed {
 		t.Error("linear work reported as not linear")
 	}
-	r = &recorder{TB: t}
-	if Linear(r, 4000, quadratic); !r.failed {
-		t.Error("quadratic work not caught")
+	// A burst of load can slow every round of the small size, and once hid the difference: a few tries.
+	for range 3 {
+		r = &recorder{TB: t}
+		if Linear(r, 4000, quadratic); r.failed {
+			return
+		}
 	}
+	t.Error("quadratic work not caught")
 }
