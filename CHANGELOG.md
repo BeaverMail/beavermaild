@@ -9,6 +9,7 @@
   connecting. **Check before upgrading**: a tenant other than the default one whose relay is internal, or on
   this server, has its mail queued, with the reason in the log, and returned when the queue lifetime ends,
   unless `smtp.outbound_allow_private` is on. The global relay and the default tenant are unchanged.
+- Fix (delivery test): `POST /delivery/test` refuses the internal addresses MX delivery refuses.
 
 ## 0.6.0
 

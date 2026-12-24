@@ -15,7 +15,7 @@ import (
 // test that only looks at the reply code still catches a malformed reply.
 //
 // MX lookups never reach the DNS: no domain has MX records, except nullmx.test and its subdomains,
-// which publish a null MX (RFC 7505). Real answers made tests depend on the network (example.com has
+// which publish a null MX (RFC 7505), and internalmx.test, whose MX is this machine. Real answers made tests depend on the network (example.com has
 // a null MX). mxLookups counts the queries per name.
 func TestMain(m *testing.M) {
 	lookupMX = func(_ context.Context, name string) ([]*net.MX, error) {
@@ -25,6 +25,9 @@ func TestMain(m *testing.M) {
 		mxLookupsMu.Unlock()
 		if name == "nullmx.test" || strings.HasSuffix(name, ".nullmx.test") {
 			return []*net.MX{{Host: ".", Pref: 0}}, nil
+		}
+		if name == "internalmx.test" {
+			return []*net.MX{{Host: "127.0.0.1", Pref: 0}}, nil
 		}
 		return nil, &net.DNSError{Err: "no such host", Name: name, IsNotFound: true}
 	}

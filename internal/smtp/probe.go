@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/BeaverMail/beavermaild/internal/dnsname"
+	"github.com/BeaverMail/beavermaild/internal/security"
 	"net"
 	"strings"
 	"time"
@@ -120,7 +121,7 @@ func probeMX(ctx context.Context, cfg RemoteConfig, to string) ProbeResult {
 	res.Steps = append(res.Steps, ProbeStep{Name: "mx_lookup", OK: true, Detail: strings.Join(hosts, ", ")})
 
 	// Connectivity only — skip MTA-STS HTTPS/DNS (can hang; not needed for a probe).
-	opts := mxOptionsForPolicy(ClientOptions{Network: cfg.MXOptions.Network}, nil, cfg.tlsLevel(domain), dnsname.ToASCII(domain))
+	opts := mxOptionsForPolicy(ClientOptions{Network: cfg.MXOptions.Network, RejectPrivate: cfg.MXOptions.RejectPrivate}, nil, cfg.tlsLevel(domain), dnsname.ToASCII(domain))
 	var lastFail ProbeResult
 	for _, host := range hosts {
 		if err := ctx.Err(); err != nil {
@@ -173,6 +174,9 @@ func probeConnect(ctx context.Context, addr string, opts ClientOptions) (steps [
 		host = addr
 	}
 	dialer := net.Dialer{Timeout: probeDialTimeout, Resolver: opts.resolver()}
+	if opts.RejectPrivate {
+		dialer.Control = security.RejectInternalDial
+	}
 	raw, err := dialer.DialContext(ctx, opts.dialNetwork(), opts.dialAddr(addr))
 	if err != nil {
 		steps = append(steps, ProbeStep{Name: "connect", OK: false, Error: err.Error()})

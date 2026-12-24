@@ -2,6 +2,7 @@ package smtp
 
 import (
 	"context"
+	"strings"
 	"testing"
 )
 
@@ -44,6 +45,16 @@ func TestProbeMXLookupTimeout(t *testing.T) {
 	}
 	if !stepHasError(res, "mx_lookup") && !stepHasError(res, "connect") {
 		t.Fatalf("want mx_lookup or connect error, steps %#v", res.Steps)
+	}
+}
+
+// The probe refuses what MX delivery refuses.
+func TestProbeMXRefusesInternalAddress(t *testing.T) {
+	t.Parallel()
+	res := ProbeRemote(context.Background(), RemoteConfig{MXOptions: ClientOptions{RejectPrivate: true}}, ProbeRequest{Mode: "mx", To: "internalmx.test"})
+	last := res.Steps[len(res.Steps)-1]
+	if res.OK || last.Name != "connect" || !strings.Contains(last.Error, "refusing to connect") {
+		t.Fatalf("steps %+v", res.Steps)
 	}
 }
 
