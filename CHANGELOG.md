@@ -2,6 +2,27 @@
 
 ## Unreleased
 
+**Check before upgrading:**
+
+- **Global relay** (`smtp.relay`): the server does not start if it is not `host:port`, or if it has a user and
+  password without `relay_starttls` (port 465 and loopback excepted). No mail could leave with such settings.
+- **Relay on port 465**: always TLS from the first byte now. A relay that speaks clear text or STARTTLS on that
+  port must be set on another port.
+- **Relay of a tenant**: a short name (`relay:25`) is no longer completed with the `search` domains of
+  `/etc/resolv.conf`: write the full name. `smtp.outbound_allow_private` keeps the old behaviour.
+- **API clients that set the relay of a domain** now get `400` for a user and password without
+  `"relay_starttls": true` (off by default; port 465 and loopback excepted), a new `relay_host` without the
+  password again, or a user without a password. Relays already stored are checked only when changed.
+
+- Security (relay of a domain): changing `relay_host` without the password kept the stored one, so an admin of the
+  tenant, or whoever had their key, could point the relay to a server of their own and read it. The password now
+  stays with its host: a new host needs it again, or the change gets `400`.
+- Relays on port 465 work: the server waited five minutes for a greeting in clear, and nothing was delivered.
+- A relay that cannot work (no port, a URL, an impossible name, a user without a password, credentials without
+  TLS) is refused when it is set, instead of leaving the mail in the queue until it expires, or returning it.
+  A `smtp.relay_user` without a password logs a warning at startup.
+- Removing the relay of a domain (`"relay_host": ""`) removes its user too: it stayed stored for the next relay.
+- Web panel: STARTTLS turned off on a domain's relay was shown as on, and turned on again at the next save.
 - Security (DKIM): `go-msgauth` 0.7.2 refuses RSA keys over 8192 bits, which cost the CPU of the server that
   verifies them and which any sender can publish, and no longer leaks memory when a message cannot be read.
 - Dependencies updated: `golang.org/x/net` 0.65 (GO-2026-7051; long names were already refused before the

@@ -154,12 +154,12 @@ deleted its `external_id` can be used again.
 | `antispam` | bool | |
 | `send_max_messages`, `send_window` | number, duration | per-domain submission rate, e.g. `100` per `"1h"`; `0`/empty = global |
 | `storage_bytes`, `messages_quota` | number | default per-account quotas; `0` = global default |
-| `relay_host`, `relay_user`, `relay_password`, `relay_starttls` | | per-domain outbound relay; an internal address gets `400`, except in the default tenant or with `smtp.outbound_allow_private` (see [tls-ops.md](tls-ops.md)); on PATCH an empty `relay_password` keeps the stored one |
+| `relay_host`, `relay_user`, `relay_password`, `relay_starttls` | | per-domain outbound relay; an internal address gets `400`, except in the default tenant or with `smtp.outbound_allow_private` (see [tls-ops.md](tls-ops.md)). `relay_host` is `host:port` (port 465 is TLS from the first byte, any other uses STARTTLS when `relay_starttls` is set); outside the default tenant, unless `smtp.outbound_allow_private` is set, it must be a full name or an IP address. `relay_user` needs `relay_password`, and both need `relay_starttls` or port 465, except on loopback. Anything else gets `400`. On PATCH an empty `relay_password` keeps the stored one, except with a `relay_host` on another host: send the password again, or `400`. An empty `relay_host` removes the user and password too |
 | `login_disabled` | bool | PATCH only, admin and provisioner only; see [Suspending a customer](#suspending-a-customer) |
 
 **PATCH is a partial update**: only the fields in the body change, omitted fields keep their stored value. To clear
 a value send it explicitly (`"catch_all": ""`, `"storage_bytes": 0`). `cert_pem`/`key_pem` and `relay_password` keep
-the stored secret when empty. There is no version check (ETag): two clients that change the same field at the same
+the stored secret when empty (the password only for the same relay host). There is no version check (ETag): two clients that change the same field at the same
 time still race, last write wins.
 
 **Domain** (response) has the input fields (except secrets and PEMs) plus `id`, `dkim_selector`, `dkim_dns_name`,

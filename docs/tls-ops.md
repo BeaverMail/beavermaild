@@ -14,7 +14,7 @@ How Beaver loads certificates and where TLS is required or optional on IMAP/SMTP
 | HTTP admin/API | `http.listen` | TLS unless loopback |
 | HTTP cleartext | `http.plain_listen` (e.g. `:80`) | Plain; ACME HTTP-01 + 301 to HTTPS only |
 | Outbound MX | queue worker | Opportunistic STARTTLS, certificate not verified (RFC 7435) |
-| Outbound relay | `smtp.relay` | Optional STARTTLS (`relay_starttls`), PKIX verify |
+| Outbound relay | `smtp.relay` | Optional STARTTLS (`relay_starttls`), TLS from the first byte on port 465, PKIX verify |
 | MTA-STS | outbound MX | When policy is `enforce`: mandatory STARTTLS + PKIX |
 
 STARTTLS and implicit TLS listeners are always available: without `tls.cert_file`/`tls.key_file`, Beaver serves a self-signed certificate generated once under `<data_dir>/tls/self/`. Fine for server-to-server STARTTLS (opportunistic, unverified); mail clients will warn, so give them a real certificate.
@@ -188,7 +188,8 @@ STARTTLS and QUIT until they upgrade. Everyone else is unaffected.
    equal ones in random order), and starts no new one after 10 minutes. The next host is tried when one
    is unreachable, refuses the session in its greeting (`4xx` or `5xx`), answers `421`, or drops or stalls
    the connection before any of the message is sent. When all of them do, the message stays queued. MX and policy lookups never use
-   the `search` list of `/etc/resolv.conf`; the relay name does, so it may be a short one.
+   the `search` list of `/etc/resolv.conf`; the name of the global relay and of the relays of the default tenant
+   does, so it may be a short one; the relay of another tenant needs a full name.
 2. If EHLO offers `STARTTLS`, upgrade (TLS 1.2 or later: TLS 1.0/1.1 must not be used, RFC 8996; an
    MX offering nothing newer is skipped like an unreachable one).
 3. The certificate is **not** verified: any MX that can encrypt gets the mail encrypted (RFC 7435
@@ -299,6 +300,10 @@ the queue lifetime ends. `POST /api/v1/delivery/test` (see api.md) checks a doma
 
 Env: `BEAVER_SMTP_RELAY_STARTTLS=1`.
 
+The relay is always `host:port`. On port 465 TLS starts with the first byte (RFC 8314 3.3) and `relay_starttls`
+is not used. The server does not start with a relay without a valid port, or with credentials and neither
+`relay_starttls` nor port 465 (loopback excepted): no message could leave.
+
 With `relay_starttls` set, a relay that does not offer STARTTLS is an error (no silent plaintext session:
 that is what a STARTTLS-stripping attacker would cause). `relay_user`/`relay_password` are sent only over
 TLS, except to a relay on the loopback interface (`127.0.0.1`, `::1`, `localhost`).
@@ -322,7 +327,7 @@ policy id is not fetched again for 5 minutes. The cache holds at most 10000 doma
 fetched goes first); a policy with more than 100 `mx` lines, or 8 KB of `mx` names, is ignored.
 
 Through a relay (global `smtp.relay` or per-domain), the relay host name is the policy domain
-(RFC 8461 3.4): under `enforce` the relay must match the policy `mx`, offer STARTTLS and present a valid
+(RFC 8461 3.4): under `enforce` the relay must match the policy `mx`, offer STARTTLS (or be on port 465) and present a valid
 certificate, whatever `relay_starttls` and `outbound_tls_insecure_skip_verify` say. Relays given as an IP
 address or on loopback have no policy.
 
