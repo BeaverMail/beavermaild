@@ -202,6 +202,59 @@ func TestOutboundStreamed(t *testing.T) {
 	}
 }
 
+// A message made of a header only (valid: RFC 5322 3.5, the body is optional) is signed and sent, with the
+// empty line it lacks; the size announced to the next hop counts it.
+func TestOutboundHeaderOnly(t *testing.T) {
+	ctx := context.Background()
+	store, err := sqlite.Open(ctx, "file:"+t.TempDir()+"/store.sqlite")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	q := mail.NewQueue(store, blob.NewFS(t.TempDir()+"/blobs"))
+	keyPath := filepath.Join(t.TempDir(), "dkim.pem")
+	if err := dkimout.GenerateKey(keyPath); err != nil {
+		t.Fatal(err)
+	}
+	signer, err := dkimout.New(dkimout.Config{Selector: "s", Domain: "example.org", KeyPath: keyPath})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec, err := dkimout.PublicKeyDNS(keyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const header = "From: alice@example.org\r\nSubject: header only"
+	for raw, want := range map[string]string{
+		"From: alice@example.org\nSubject: header only\n":       header + "\r\n\r\n",
+		"From: alice@example.org\nSubject: header only":         header + "\r\n\r\n",
+		"From: alice@example.org\nSubject: header only\n\n":     header + "\r\n\r\n",
+		"From: alice@example.org\nSubject: header only\n\nbody": header + "\r\n\r\nbody",
+	} {
+		id, err := q.Enqueue(ctx, "alice@example.org", []string{"bob@example.net"}, []byte(raw))
+		if err != nil {
+			t.Fatal(err)
+		}
+		e, err := q.Get(ctx, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out, err := q.OpenOutbound(ctx, e.Msg, signer, "alice@example.org")
+		if err != nil {
+			t.Errorf("%q: %v", raw, err)
+			continue
+		}
+		wire, err := out.Bytes()
+		if err != nil || int64(len(wire)) != out.Size || !bytes.HasSuffix(wire, []byte("\r\n"+want)) {
+			t.Errorf("%q: sent as %q (%d octets, announced %d), %v", raw, wire, len(wire), out.Size, err)
+		}
+		verifs, err := dkim.VerifyWithOptions(bytes.NewReader(wire), &dkim.VerifyOptions{LookupTXT: func(string) ([]string, error) { return []string{rec}, nil }})
+		if err != nil || len(verifs) != 1 || verifs[0].Err != nil {
+			t.Errorf("%q: DKIM %v %+v", raw, err, verifs)
+		}
+	}
+}
+
 func mustRead(t *testing.T, path string, n int) []byte {
 	t.Helper()
 	f, err := os.Open(path)

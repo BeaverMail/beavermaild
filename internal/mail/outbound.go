@@ -36,6 +36,8 @@ type Outbound struct {
 	prefix []byte // signature field, written before the message
 	header []byte // wire-form header block, at most maxOutboundHeader octets
 	open   func() (io.ReadCloser, error)
+	// endHeader adds the empty line a message made of a header only lacks (Size counts it).
+	endHeader bool
 }
 
 // OutboundBytes wraps a message held in memory (notifications, tests, the CLI).
@@ -63,7 +65,7 @@ func (q *Queue) OpenOutbound(ctx context.Context, msg storage.QueueMessage, sign
 }
 
 func newOutbound(open func() (io.ReadCloser, error), signer OutboundSigner, signAs string) (*Outbound, error) {
-	o := &Outbound{open: open}
+	o := &Outbound{open: open, endHeader: true}
 	src, err := open()
 	if err != nil {
 		return nil, err
@@ -124,7 +126,16 @@ func (o *Outbound) WriteTo(w io.Writer) (int64, error) {
 	if _, err := io.Copy(wire, src); err != nil {
 		return cw.n, err
 	}
-	err = wire.Close()
+	if err := wire.Close(); err != nil {
+		return cw.n, err
+	}
+	if o.endHeader && wire.inHeader { // no body, nor the empty line before it, which a signer needs (RFC 6376 3.4)
+		end := "\r\n"
+		if wire.last != '\n' {
+			end = "\r\n\r\n"
+		}
+		_, err = io.WriteString(cw, end)
+	}
 	return cw.n, err
 }
 
