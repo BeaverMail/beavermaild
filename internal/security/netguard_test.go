@@ -55,7 +55,7 @@ func TestIsInternalAddr(t *testing.T) {
 	for addr, want := range map[string]bool{
 		"127.0.0.1:25": true, "localhost:25": true, "LOCALHOST": true, "10.1.2.3:587": true, "[::1]:25": true,
 		"[fd00::1]:25": true, "[fd00::1]": true, "169.254.169.254:80": true, ":25": true, "": true,
-		"[::ffff:10.0.0.1]:25": true, "192.0.2.1:25": false, "[2001:db8::1]:587": false, "smtp.example.com:587": false,
+		"[::ffff:10.0.0.1]:25": true, "[fe80::1%eth0]:25": true, "192.0.2.1:25": false, "[2001:db8::1]:587": false, "smtp.example.com:587": false,
 	} {
 		if got := IsInternalAddr(addr); got != want {
 			t.Errorf("%q: %v, want %v", addr, got, want)

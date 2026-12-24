@@ -52,6 +52,7 @@ type ClientOptions struct {
 	STARTTLS              bool // relay: upgrade when configured
 	OpportunisticSTARTTLS bool // MX: upgrade when EHLO offers STARTTLS
 	TLSInsecureSkipVerify bool // skip server cert verification (dev/self-signed relay only)
+	ImplicitTLS           bool // relay: TLS from the first octet (port 465), no STARTTLS
 	RequireTLS            bool // STARTTLS mandatory, TLS 1.2+, never clear (MTA-STS enforce, smtp.tls_policy)
 	// VerifyDomain (smtp.tls_policy "secure") requires a certificate chaining to a trusted root and
 	// valid for this domain or a subdomain of it, whatever TLSInsecureSkipVerify says.
@@ -220,6 +221,12 @@ func SendMessage(ctx context.Context, addr, mailFrom, rcptTo string, msg *mail.O
 	tc := &timeoutConn{Conn: raw, d: clientCommandTimeout}
 	_ = raw.SetDeadline(time.Now().Add(clientCommandTimeout)) // the 220 greeting (4.5.3.2.1)
 	var conn net.Conn = tc
+	if opts.ImplicitTLS {
+		if conn, err = clientTLS(tc, host, opts); err != nil {
+			return "", tlsFailure{fmt.Errorf("smtp client tls: %w", err)}
+		}
+		opts.STARTTLS, opts.OpportunisticSTARTTLS, opts.RequireTLS = false, false, false // done
+	}
 
 	r := bufio.NewReader(conn)
 	if err := expectCode(r, 220); err != nil {
@@ -451,6 +458,15 @@ func startTLS(conn net.Conn, r *bufio.Reader, host string, opts ClientOptions) (
 	if err := cmd(conn, r, "STARTTLS", 220); err != nil {
 		return nil, err
 	}
+	tlsConn, err := clientTLS(conn, host, opts)
+	if err != nil {
+		return nil, fmt.Errorf("smtp client starttls: %w", err)
+	}
+	return tlsConn, nil
+}
+
+// clientTLS does the handshake.
+func clientTLS(conn net.Conn, host string, opts ClientOptions) (net.Conn, error) {
 	cfg := &tls.Config{
 		ServerName:         host,
 		MinVersion:         tls.VersionTLS12,
@@ -479,7 +495,7 @@ func startTLS(conn net.Conn, r *bufio.Reader, host string, opts ClientOptions) (
 	}
 	tlsConn := tls.Client(conn, cfg)
 	if err := tlsConn.Handshake(); err != nil {
-		return nil, fmt.Errorf("smtp client starttls: %w", err)
+		return nil, err
 	}
 	return tlsConn, nil
 }

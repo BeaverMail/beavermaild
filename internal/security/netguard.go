@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"slices"
 	"strings"
 	"syscall"
@@ -120,8 +121,9 @@ func IsInternalAddr(addr string) bool {
 	if err != nil {
 		host = addr
 	}
-	ip := net.ParseIP(strings.Trim(host, "[]"))
-	return host == "" || IsLoopbackAddr(addr) || ip != nil && IsInternalIP(ip)
+	host = strings.Trim(host, "[]")
+	ip, err := netip.ParseAddr(host) // with its zone, which net.ParseIP refuses
+	return host == "" || IsLoopbackAddr(addr) || err == nil && IsInternalIP(net.IP(ip.AsSlice()))
 }
 
 // IsLoopbackAddr reports whether host:port (or host) names the loopback interface.

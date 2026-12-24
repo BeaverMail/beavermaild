@@ -82,6 +82,7 @@ func DeliverRemote(ctx context.Context, cfg RemoteConfig, mailFrom, rcptTo strin
 // whatever the relay settings say. Address literals have no policy; a loopback relay is local.
 func relayOptionsForPolicy(ctx context.Context, cfg RemoteConfig) (ClientOptions, error) {
 	opts := cfg.RelayOptions
+	opts.ImplicitTLS = security.ImplicitTLSRelay(cfg.Relay)
 	host, _, err := net.SplitHostPort(cfg.Relay)
 	if err != nil {
 		host = cfg.Relay

@@ -84,7 +84,9 @@ func ProbeRemote(ctx context.Context, cfg RemoteConfig, req ProbeRequest) ProbeR
 
 func probeRelay(ctx context.Context, cfg RemoteConfig) ProbeResult {
 	res := ProbeResult{Mode: "relay", Host: cfg.Relay}
-	step, conn, r, caps, ok := probeConnect(ctx, cfg.Relay, cfg.RelayOptions)
+	opts := cfg.RelayOptions
+	opts.ImplicitTLS = security.ImplicitTLSRelay(cfg.Relay)
+	step, conn, r, caps, ok := probeConnect(ctx, cfg.Relay, opts)
 	res.Steps = append(res.Steps, step...)
 	if !ok {
 		return res
@@ -185,7 +187,17 @@ func probeConnect(ctx context.Context, addr string, opts ClientOptions) (steps [
 	_ = raw.SetDeadline(time.Now().Add(probeIOTimeout))
 	steps = append(steps, ProbeStep{Name: "connect", OK: true, Detail: addr})
 
-	r = bufio.NewReader(raw)
+	conn = raw
+	if opts.ImplicitTLS {
+		if conn, err = clientTLS(raw, host, opts); err != nil {
+			_ = raw.Close()
+			steps = append(steps, ProbeStep{Name: "tls", OK: false, Error: err.Error()})
+			return steps, nil, nil, caps, false
+		}
+		steps = append(steps, ProbeStep{Name: "tls", OK: true})
+		opts.STARTTLS, opts.OpportunisticSTARTTLS, opts.RequireTLS = false, false, false // done
+	}
+	r = bufio.NewReader(conn)
 	if err := expectCode(r, 220); err != nil {
 		_ = raw.Close()
 		steps = append(steps, ProbeStep{Name: "banner", OK: false, Error: err.Error()})
@@ -193,7 +205,7 @@ func probeConnect(ctx context.Context, addr string, opts ClientOptions) (steps [
 	}
 	steps = append(steps, ProbeStep{Name: "banner", OK: true})
 
-	caps, err = ehlo(raw, r, "beavermail-probe")
+	caps, err = ehlo(conn, r, "beavermail-probe")
 	if err != nil {
 		_ = raw.Close()
 		steps = append(steps, ProbeStep{Name: "ehlo", OK: false, Error: err.Error()})
@@ -201,7 +213,6 @@ func probeConnect(ctx context.Context, addr string, opts ClientOptions) (steps [
 	}
 	steps = append(steps, ProbeStep{Name: "ehlo", OK: true})
 
-	conn = raw
 	preTLSCaps := caps
 	if wantSTARTTLS(opts) && caps.StartTLS {
 		tlsConn, err := startTLS(conn, r, host, opts)
