@@ -598,6 +598,11 @@ func (c *Config) validateSMTPTLS() error {
 	if _, err := c.SMTPRequireSTARTTLSFrom(); err != nil {
 		return err
 	}
+	if relay := c.SMTPRelay(); relay != "" {
+		if err := security.CheckRelay(relay, c.SMTPRelayStartTLS(), c.SMTPRelayUser() != "" && c.SMTPRelayPassword() != ""); err != nil {
+			return fmt.Errorf("config: smtp.%w", err)
+		}
+	}
 	// RFC 4954 14: relay credentials never go to an unverified certificate, so this relay could
 	// deliver nothing: fail at startup rather than leave every message queued until it expires.
 	// The accessors, as the relay settings at runtime: the same trimmed values.

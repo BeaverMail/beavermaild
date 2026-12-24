@@ -55,6 +55,8 @@ func (d remoteDeliverer) DeliverRemote(ctx context.Context, mailFrom, rcptTo str
 				cfg.RelayOptions.AllowPlainAuth = security.IsLoopbackAddr(cfg.Relay)
 				// Set by the tenant's admin, not by the operator: no way into our network.
 				cfg.RelayOptions.RejectOwn = dom.TenantID != directory.DefaultTenantID && cfg.MXOptions.RejectPrivate
+				// Nor by a short name, which the search list of resolv.conf completes with our domain ("localhost" is no DNS name).
+				cfg.RelayOptions.ExactHost = cfg.RelayOptions.RejectOwn && !security.IsLoopbackAddr(cfg.Relay)
 			}
 		}
 	}

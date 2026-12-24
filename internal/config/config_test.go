@@ -392,9 +392,33 @@ func TestSMTPRelayCredentialsNeedVerifiedTLS(t *testing.T) {
 	} {
 		c := config.Default(t.TempDir())
 		c.SMTP.Relay, c.SMTP.RelayUser, c.SMTP.OutboundTLSInsecureSkip = tc.relay, tc.user, tc.skip
+		c.SMTP.RelayStartTLS = true
 		if tc.user != "" {
 			c.SMTP.RelayPassword = "secret"
 		}
+		if err := c.Validate(); (err == nil) != tc.ok {
+			t.Errorf("%+v: %v", tc, err)
+		}
+	}
+}
+
+// A relay that no message can leave through stops the start.
+func TestSMTPRelayChecked(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		relay, user string
+		starttls    bool
+		ok          bool
+	}{
+		{"", "", false, true},
+		{" smtp.example.com:587 ", "", false, true},
+		{"smtp.example.com", "", false, false},
+		{"smtp.example.com:587", "user", false, false}, // the password never goes in clear
+		{"smtp.example.com:587", "user", true, true},
+		{"smtp.example.com:465", "user", false, true},
+	} {
+		c := config.Default(t.TempDir())
+		c.SMTP.Relay, c.SMTP.RelayUser, c.SMTP.RelayPassword, c.SMTP.RelayStartTLS = tc.relay, tc.user, "secret", tc.starttls
 		if err := c.Validate(); (err == nil) != tc.ok {
 			t.Errorf("%+v: %v", tc, err)
 		}

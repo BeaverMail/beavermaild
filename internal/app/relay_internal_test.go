@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/BeaverMail/beavermaild/internal/config"
 	"github.com/BeaverMail/beavermaild/internal/directory"
@@ -49,6 +50,16 @@ func TestDomainRelayRefusesInternalNetwork(t *testing.T) {
 	tenant, err := a.dir.CreateTenant(ctx, "B", "", 0)
 	if err != nil {
 		t.Fatal(err)
+	}
+	// Exactly the name given: the search list of resolv.conf would complete it with a domain of ours.
+	if _, err := a.dir.CreateDomainWithOpts(ctx, tenant.ID, "b0.example", directory.DomainCreateOpts{RelayHost: "relay.invalid:25"}); err != nil {
+		t.Fatal(err)
+	}
+	short, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	_, err = remoteDeliverer{base: a.remote, dir: a.dir}.DeliverRemote(short, "alice@b0.example", "bob@example.com", mail.OutboundBytes([]byte("Subject: x\r\n\r\nhi\r\n")), nil)
+	if err == nil || !strings.Contains(err.Error(), "lookup relay.invalid.") {
+		t.Errorf("relay name looked up with the search list: %v", err)
 	}
 	for _, c := range []struct {
 		name, relay  string

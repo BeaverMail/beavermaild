@@ -110,6 +110,9 @@ func Open(ctx context.Context, log *slog.Logger, cfg *config.Config) (*App, erro
 	if _, rt, err := cfg.IMAPListenerLimits(); err == nil && rt > 0 && rt < 30*time.Minute {
 		log.Warn("imap.read_timeout is under 30 minutes: idle IMAP clients are logged out sooner than RFC 3501 5.4 allows", "read_timeout", rt)
 	}
+	if cfg.SMTPRelay() != "" && cfg.SMTPRelayUser() != "" && cfg.SMTPRelayPassword() == "" {
+		log.Warn("smtp.relay_user is set without smtp.relay_password: the server does not log in to the relay, which may return the mail")
+	}
 	if domainTLS.OnlySelfSigned() {
 		log.Warn("tls: only the self-signed certificate is available; mail clients (IMAP, submission) will reject it. Set tls.cert_file, tls.acme_hosts or a domain certificate (RFC 8314 4.4)")
 	}
