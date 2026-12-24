@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"net"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unicode"
 
@@ -30,6 +31,9 @@ const (
 	clientDialTimeout    = 30 * time.Second
 	clientCommandTimeout = 5 * time.Minute
 	clientDataTimeout    = 10 * time.Minute
+	// shutdownReplyWait is what is left, at shutdown, to a server that has the message and has not
+	// answered yet (within the 7 s the app waits in all).
+	shutdownReplyWait = 5 * time.Second
 )
 
 // timeoutConn starts a fresh timer on every Write (one command or data buffer); Reads run against it.
@@ -178,12 +182,12 @@ func SendMessage(ctx context.Context, addr, mailFrom, rcptTo string, msg *mail.O
 	mustUTF8 := addressNeedsUTF8(mailFrom) || addressNeedsUTF8(rcptTo) || headersUTF8 && opts.DSN != nil && opts.DSN.SMTPUTF8
 
 	host := hostOf(addr)
-	bodySent := false // some of the message may have reached the server
+	var bodySent atomic.Bool // some of the message may have reached the server
 	defer func() {
 		// Alone, the error is "EOF": say which server, and whether it may have the message.
 		switch {
 		case isDialError(err) || !connectionLost(err):
-		case bodySent:
+		case bodySent.Load():
 			err = fmt.Errorf("smtp: %s: connection lost while sending the message: %w", host, err)
 		default:
 			err = hostFailure{fmt.Errorf("smtp: %s: connection lost before the message was sent: %w", host, err)}
@@ -206,7 +210,13 @@ func SendMessage(ctx context.Context, addr, mailFrom, rcptTo string, msg *mail.O
 		return "", fmt.Errorf("smtp client dial: %w", err)
 	}
 	defer raw.Close()
-	defer context.AfterFunc(ctx, func() { _ = raw.Close() })() // shutdown must not wait for the timeouts
+	defer context.AfterFunc(ctx, func() { // shutdown must not wait for the timeouts
+		wait := time.Duration(0)
+		if bodySent.Load() { // cut now, a message the server takes would go out again after the restart
+			wait = shutdownReplyWait
+		}
+		time.AfterFunc(wait, func() { _ = raw.Close() })
+	})()
 	tc := &timeoutConn{Conn: raw, d: clientCommandTimeout}
 	_ = raw.SetDeadline(time.Now().Add(clientCommandTimeout)) // the 220 greeting (4.5.3.2.1)
 	var conn net.Conn = tc
@@ -323,7 +333,7 @@ func mailFromLine(mailFrom string, size int64, caps clientCaps, authenticated bo
 	return mailLine
 }
 
-func sendSequential(conn net.Conn, r *bufio.Reader, mailLine, rcptLine string, msg *mail.Outbound, caps clientCaps, bodySent *bool) (string, error) {
+func sendSequential(conn net.Conn, r *bufio.Reader, mailLine, rcptLine string, msg *mail.Outbound, caps clientCaps, bodySent *atomic.Bool) (string, error) {
 	if err := cmd(conn, r, mailLine, 250); err != nil {
 		return "", err
 	}
@@ -333,7 +343,7 @@ func sendSequential(conn net.Conn, r *bufio.Reader, mailLine, rcptLine string, m
 	return sendBody(conn, r, msg, caps, bodySent)
 }
 
-func sendPipelined(conn net.Conn, r *bufio.Reader, mailLine, rcptLine string, msg *mail.Outbound, caps clientCaps, bodySent *bool) (string, error) {
+func sendPipelined(conn net.Conn, r *bufio.Reader, mailLine, rcptLine string, msg *mail.Outbound, caps clientCaps, bodySent *atomic.Bool) (string, error) {
 	useBDAT := caps.Chunking && msg.Size > 0
 	if err := writeLine(conn, mailLine); err != nil {
 		return "", err
@@ -342,7 +352,7 @@ func sendPipelined(conn net.Conn, r *bufio.Reader, mailLine, rcptLine string, ms
 		return "", err
 	}
 	if useBDAT {
-		*bodySent = true
+		bodySent.Store(true)
 		if err := writeBDATChunk(conn, msg); err != nil {
 			return "", err
 		}
@@ -363,16 +373,16 @@ func sendPipelined(conn net.Conn, r *bufio.Reader, mailLine, rcptLine string, ms
 	if err := tagReply(expectCode(r, 354), "DATA"); err != nil {
 		return "", err
 	}
-	*bodySent = true
+	bodySent.Store(true)
 	if err := writeDATABody(conn, msg); err != nil {
 		return "", err
 	}
 	return finishMessage(conn, r, "DATA")
 }
 
-func sendBody(conn net.Conn, r *bufio.Reader, msg *mail.Outbound, caps clientCaps, bodySent *bool) (string, error) {
+func sendBody(conn net.Conn, r *bufio.Reader, msg *mail.Outbound, caps clientCaps, bodySent *atomic.Bool) (string, error) {
 	if caps.Chunking && msg.Size > 0 {
-		*bodySent = true
+		bodySent.Store(true)
 		if err := writeBDATChunk(conn, msg); err != nil {
 			return "", err
 		}
@@ -381,7 +391,7 @@ func sendBody(conn net.Conn, r *bufio.Reader, msg *mail.Outbound, caps clientCap
 	if err := cmd(conn, r, "DATA", 354); err != nil {
 		return "", err
 	}
-	*bodySent = true
+	bodySent.Store(true)
 	if err := writeDATABody(conn, msg); err != nil {
 		return "", err
 	}

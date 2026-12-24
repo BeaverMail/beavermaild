@@ -382,7 +382,7 @@ func (a *App) Run(ctx context.Context) error {
 	if err := startPprof(ctx, a.log); err != nil {
 		return err
 	}
-	errCh := make(chan error, 3)
+	errCh := make(chan error, 4)
 
 	dm := daemon.NewManager(a.log, daemon.Config{
 		SocketDir:      a.cfg.PluginsSMTPSocketDir(),
@@ -417,7 +417,7 @@ func (a *App) Run(ctx context.Context) error {
 		}
 	}
 
-	// Listeners get their own context so they can drain (IMAP BYE, SMTP 421, close_notify)
+	// Listeners and the queue worker get their own context so they can drain (IMAP BYE, SMTP 421, close_notify)
 	// before storage is closed, both on SIGTERM and when one of them fails.
 	srvCtx, stopServers := context.WithCancel(ctx)
 	defer stopServers()
@@ -444,7 +444,11 @@ func (a *App) Run(ctx context.Context) error {
 	if a.remote.MTASTS != nil {
 		go a.remote.MTASTS.Run(ctx)
 	}
-	go mail.NewWorker(a.log, a.queue, a.inbox, a.dir, remoteDeliverer{base: a.remote, dir: a.dir}, signer, policy).Run(ctx)
+	running++ // it stores the outcome of the deliveries in flight before storage is closed
+	go func() {
+		mail.NewWorker(a.log, a.queue, a.inbox, a.dir, remoteDeliverer{base: a.remote, dir: a.dir}, signer, policy).Run(srvCtx)
+		errCh <- nil
+	}()
 
 	_, _, tlsOn := a.cfg.TLSPair()
 	storeInfo := a.cfg.StorePath()
@@ -525,7 +529,7 @@ func mailServices(cfg *config.Config) []httpapi.MailService {
 	return out
 }
 
-// shutdownGrace bounds the wait for listeners to drain (their own drain is 5s).
+// shutdownGrace bounds the wait for listeners and the queue worker to drain (their own drain is 5s).
 const shutdownGrace = 7 * time.Second
 
 // Close releases storage handles and stops plugin daemons.

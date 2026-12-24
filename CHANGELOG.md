@@ -15,6 +15,9 @@
   pass, one copy per second, and so did the notice of an expired one. The attempt is now stored before
   sending: nothing is sent when it cannot be. After a crash, a message that was being sent is tried again
   at its next retry time, not at once.
+- Fix (restart): a stop sent a message again to recipients who already had it, when others of the same
+  message were still being tried, or when the stop came before the server's final answer. Each outcome is
+  now stored at once, and a server that has the message gets up to 5 s to answer.
 - Fix (outbound queue): a message that could not be read or signed was tried again at every pass, and 16 of
   them stopped all outbound mail for up to 3 days. With DKIM on, anyone with an account could cause it with
   messages made of a header only. Such a failure now waits for its retry time like any other, and a

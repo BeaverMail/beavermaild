@@ -153,7 +153,8 @@ On `SIGTERM`/`SIGINT` Beaver stops accepting connections, then:
 
 - IMAP sessions (including IDLE) get `* BYE [UNAVAILABLE] Server shutting down`;
 - SMTP sessions waiting for a command get `421 4.3.2 <hostname> Service shutting down`;
-- a command already running completes first, then the TLS connection closes with `close_notify`.
+- a command already running completes first, then the TLS connection closes with `close_notify`;
+- outbound deliveries in progress are cut and tried again after the restart, except that a server which has the message gets up to 5 s to answer, so it does not get it twice.
 
 Sessions get up to 5 s; the process exits after at most ~7 s. Clients see an orderly close and can reconnect silently. A `DATA` transfer cut by shutdown gets no `250`, so the sender retries; no mail is lost.
 
