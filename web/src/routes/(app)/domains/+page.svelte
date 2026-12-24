@@ -560,7 +560,7 @@
                             </div>
                             <label class="inline-flex items-center gap-2 text-sm sm:col-span-2">
                                 <input type="checkbox" bind:checked={relayStartTLS} />
-                                STARTTLS
+                                STARTTLS (not used on port 465, which is always TLS)
                             </label>
                         </div>
                     {/if}

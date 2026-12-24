@@ -193,7 +193,8 @@
         relayHost = domainInfo.relay_host ?? "";
         relayUser = domainInfo.relay_user ?? "";
         relayPassword = "";
-        relayStartTLS = domainInfo.relay_starttls ?? true;
+        // Off only when a relay is set with it off: a new one starts with it on.
+        relayStartTLS = !domainInfo.relay_host || !!domainInfo.relay_starttls;
         editError = "";
         editOpen = true;
     }
@@ -1111,13 +1112,13 @@
                                     id="relay-pass"
                                     type="password"
                                     bind:value={relayPassword}
-                                    placeholder="leave blank to keep"
+                                    placeholder="leave blank to keep, except for a new host"
                                     class="block w-full rounded-lg border-gray-200 px-3 py-2 text-sm"
                                 />
                             </div>
                             <label class="inline-flex items-center gap-2 text-sm sm:col-span-2">
                                 <input type="checkbox" bind:checked={relayStartTLS} />
-                                STARTTLS
+                                STARTTLS (not used on port 465, which is always TLS)
                             </label>
                         </div>
                     {/if}
