@@ -230,8 +230,10 @@ Verification can be turned off for a lab relay without credentials:
 
 Env: `BEAVER_SMTP_OUTBOUND_TLS_INSECURE=1`. It has no effect on direct MX delivery.
 
-Direct MX delivery never connects to loopback, private (RFC 1918, `fc00::/7`), link-local or unspecified
-addresses: a remote domain whose MX points there fails permanently. For a LAN where other domains' MX
+Direct MX delivery never connects to loopback, private (RFC 1918, `fc00::/7`), link-local, carrier-grade
+NAT, multicast, unspecified or other special-purpose addresses (`0.0.0.0/8`, `192.0.0.0/24`,
+`198.18.0.0/15`, `240.0.0.0/4`, `::/96`, `fec0::/10`, and NAT64 `64:ff9b::/96`, `64:ff9b:1::/48` or 6to4
+addresses that carry such an IPv4 address): a remote domain whose MX points there fails permanently. For a LAN where other domains' MX
 really are private hosts, allow it:
 
 ```json

@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Security (outbound, SSRF): MX delivery, MTA-STS and CRL fetches also refuse special-purpose networks
+  (`192.0.0.0/24`, where a cloud metadata service sits, `0.0.0.0/8`, `198.18.0.0/15`, `240.0.0.0/4`,
+  `::/96`, `fec0::/10`) and NAT64 or 6to4 addresses carrying an internal IPv4 one.
+  `smtp.outbound_allow_private` allows them for MX and MTA-STS, as it does private networks.
 - Fix (DSN, RFC 3461 5.2.7.1): `NOTIFY=SUCCESS` to an alias of several mailboxes sends one "delivered"
   notification, not one per mailbox.
 - Fix (local delivery, RFC 5321 4.2.5): a full mailbox is refused at RCPT with `452 4.2.2`, for that
