@@ -9,7 +9,7 @@ import (
 	"github.com/BeaverMail/beavermaild/internal/mail"
 )
 
-// listOptions captures LIST / LSUB reference, patterns, and LIST-EXTENDED options (RFC 5258, RFC 6154).
+// listOptions captures LIST / LSUB reference, patterns, and LIST-EXTENDED options (RFC 5258, RFC 6154, RFC 5819).
 type listOptions struct {
 	ref            string
 	patterns       []string
@@ -18,6 +18,7 @@ type listOptions struct {
 	specialUseOnly bool
 	recursiveMatch bool
 	markSubscribed bool
+	status         []string // RETURN (STATUS (items))
 }
 
 // parseListOptions parses `[(select-opts)] ref (pattern | (patterns)) [RETURN (return-opts)]`.
@@ -72,27 +73,48 @@ func parseListOptions(arg string) (listOptions, bool) {
 
 	rest = strings.TrimSpace(rest)
 	if len(rest) >= 6 && strings.EqualFold(rest[:6], "RETURN") {
-		ret, after, ok := parseListAtoms(strings.TrimSpace(rest[6:]))
-		if !ok {
+		if rest, ok = opt.parseReturn(strings.TrimSpace(rest[6:])); !ok {
 			return listOptions{}, false
 		}
 		opt.extended = true
-		for _, o := range ret {
-			switch o {
-			case "SUBSCRIBED":
-				opt.markSubscribed = true
-			case "CHILDREN", "SPECIAL-USE": // always returned
-			default:
-				return listOptions{}, false
-			}
-		}
-		rest = after
 	}
 	if rest != "" {
 		return listOptions{}, false
 	}
 	opt.patterns = acceptedPatterns(opt.patterns, opt.extended)
 	return opt, true
+}
+
+// parseReturn parses "(return-opts)", where STATUS alone has a list of its own (RFC 5819 4).
+func (opt *listOptions) parseReturn(arg string) (rest string, ok bool) {
+	if !strings.HasPrefix(arg, "(") {
+		return "", false
+	}
+	for arg = strings.TrimSpace(arg[1:]); !strings.HasPrefix(arg, ")"); arg = strings.TrimSpace(arg) {
+		end := strings.IndexAny(arg, " ()")
+		if end <= 0 {
+			return "", false
+		}
+		var name string
+		name, arg = strings.ToUpper(arg[:end]), arg[end:]
+		switch name {
+		case "SUBSCRIBED":
+			opt.markSubscribed = true
+		case "CHILDREN", "SPECIAL-USE": // always returned
+		case "STATUS":
+			inner, after, found := strings.Cut(strings.TrimSpace(arg), ")")
+			if !found || !strings.HasPrefix(inner, "(") {
+				return "", false
+			}
+			if opt.status, ok = parseStatusItems(inner[1:]); !ok {
+				return "", false
+			}
+			arg = after
+		default:
+			return "", false
+		}
+	}
+	return strings.TrimSpace(arg[1:]), true
 }
 
 // maxListPatterns bounds the patterns one LIST matches: each is tried on every folder, so 6000

@@ -223,6 +223,7 @@ func TestIMAPSelectCondstoreParam(t *testing.T) {
 	}
 
 	send(t, conn, `p3 EXAMINE "INBOX" (FOO)`)
+	expectPrefix(t, read, "* OK [CLOSED]") // a refused EXAMINE closes INBOX too (RFC 3501 6.3.1)
 	expectPrefix(t, read, "p3 BAD")
 
 	send(t, conn, `p4 LIST "" "*"`)

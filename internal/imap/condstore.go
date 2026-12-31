@@ -179,10 +179,17 @@ func parseChangedSince(rest string) (items string, since uint64, vanished, found
 // RFC 4466 select parameters: CONDSTORE (condstore reports it) and QRESYNC (...), which needs
 // ENABLE QRESYNC first (qresync).
 func selectMailboxArg(arg string, qresync bool) (name string, qr *qresyncParams, condstore bool, err error) {
-	arg = strings.TrimSpace(arg)
-	if open := matchingOpenParen(arg); open > 0 && arg[open-1] == ' ' {
-		params := strings.TrimSpace(arg[open+1 : len(arg)-1])
-		arg = arg[:open-1]
+	// The name is read first: a literal or quoted one may hold parentheses, "Mail (old)".
+	_, rest, ok := cutAString(arg)
+	if !ok {
+		return "", nil, false, errMailboxSyntax
+	}
+	arg, rest = arg[:len(arg)-len(rest)], strings.TrimSpace(rest)
+	if rest != "" {
+		if closingParen(rest) != len(rest)-1 {
+			return "", nil, false, errMailboxSyntax
+		}
+		params := strings.TrimSpace(rest[1 : len(rest)-1])
 		for params != "" {
 			upper := strings.ToUpper(params)
 			switch {
@@ -249,10 +256,13 @@ func closingParen(s string) int {
 var errUnknownSelectParam = errors.New("imap: unknown SELECT parameter")
 
 // selectNameError answers a SELECT/EXAMINE argument that names no possible mailbox: an unknown
-// select parameter is a syntax error; an invalid name just does not exist (CREATE refuses it).
+// select parameter, or text after the name, is a syntax error; an invalid name just does not exist (CREATE refuses it).
 func selectNameError(err error) string {
 	if errors.Is(err, errUnknownSelectParam) {
 		return "BAD unknown SELECT parameter"
+	}
+	if errors.Is(err, errMailboxSyntax) {
+		return "BAD mailbox name syntax"
 	}
 	return "NO mailbox does not exist"
 }

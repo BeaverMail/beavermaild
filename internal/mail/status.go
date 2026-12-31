@@ -21,10 +21,13 @@ type MailboxStatus struct {
 	// free from the quota (RFC 9208 4.1.4).
 	Deleted        uint32
 	DeletedStorage uint64
+	// Size is the sum of the RFC822.SIZE of the messages (RFC 8438 3: never less). The quota counts the
+	// stored octets, fewer when a message is stored with LF line ends.
+	Size uint64
 }
 
 // Status returns requested STATUS fields for mailboxID.
-// When fields omit UNSEEN and RECENT, only the mailbox index is scanned (no meta load).
+// When fields need no message metadata (statusNeedMessages), only the mailbox index is scanned (no meta load).
 func (ib *Inbox) Status(ctx context.Context, accountID, mailboxID uint32, fields []string) (MailboxStatus, error) {
 	if err := ib.ensureIMAPUIDBackfill(ctx, accountID, mailboxID); err != nil {
 		return MailboxStatus{}, err
@@ -34,7 +37,7 @@ func (ib *Inbox) Status(ctx context.Context, accountID, mailboxID uint32, fields
 		return MailboxStatus{}, err
 	}
 	// A mailbox without a stored HIGHESTMODSEQ (older data) gets it from the messages, as SELECT does.
-	if statusNeedFlagCounts(fields) || (statusWants(fields, "HIGHESTMODSEQ") && mbox.HighestModSeq == 0) {
+	if statusNeedMessages(fields) || (statusWants(fields, "HIGHESTMODSEQ") && mbox.HighestModSeq == 0) {
 		return ib.statusFromMessages(ctx, accountID, mailboxID, mbox)
 	}
 	return ib.statusFromIndex(ctx, accountID, mailboxID, mbox)
@@ -49,10 +52,10 @@ func statusWants(fields []string, item string) bool {
 	return false
 }
 
-func statusNeedFlagCounts(fields []string) bool {
+func statusNeedMessages(fields []string) bool {
 	for _, f := range fields {
 		switch strings.ToUpper(strings.TrimSpace(f)) {
-		case "UNSEEN", "RECENT", "DELETED", "DELETED-STORAGE":
+		case "UNSEEN", "RECENT", "DELETED", "DELETED-STORAGE", "SIZE":
 			return true
 		}
 	}
@@ -88,9 +91,10 @@ func (ib *Inbox) statusFromMessages(ctx context.Context, accountID, mailboxID ui
 		return MailboxStatus{}, err
 	}
 	var unseen, recent, deleted uint32
-	var deletedStorage uint64
+	var deletedStorage, size uint64
 	_, _, highestMod := MailboxSelectState(msgs, mbox.HighestModSeq)
 	for _, m := range msgs {
+		size += uint64(RFC822Size(m.Meta))
 		if m.Meta.Flags&FlagRecent != 0 {
 			recent++
 		}
@@ -115,5 +119,6 @@ func (ib *Inbox) statusFromMessages(ctx context.Context, accountID, mailboxID ui
 		HighestModSeq:  highestMod,
 		Deleted:        deleted,
 		DeletedStorage: deletedStorage,
+		Size:           size,
 	}, nil
 }

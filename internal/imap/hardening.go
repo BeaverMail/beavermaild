@@ -2,6 +2,7 @@
 package imap
 
 import (
+	"errors"
 	"fmt"
 
 	"github.com/BeaverMail/beavermaild/internal/mail"
@@ -26,8 +27,15 @@ func (s *session) rejectBadTag() error {
 	return err
 }
 
+var errMailboxSyntax = errors.New("imap: mailbox name syntax")
+
+// mailboxNameFromArg parses an argument that is a mailbox name and nothing else (RFC 3501 9): of an
+// unquoted "Old Mail" only "Old" was taken, and DELETE removed that folder.
 func mailboxNameFromArg(arg string) (string, error) {
-	name := parseMailboxName(arg)
+	name, ok := onlyAString(arg)
+	if !ok {
+		return "", errMailboxSyntax
+	}
 	if err := mail.ValidateMailboxName(name); err != nil {
 		return "", err
 	}

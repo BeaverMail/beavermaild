@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/BeaverMail/beavermaild/internal/storage"
@@ -128,34 +129,78 @@ func (s *session) cmdMailboxList(ctx context.Context, tag, arg, cmd string, subs
 			}
 		}
 	}
-	for _, c := range cands {
-		if !match(c.mb.Name) {
-			continue
-		}
-		childInfo := childInfoOf.has(c.mb.Name)
-		if !selected(c) && !childInfo {
-			continue
-		}
-		attrs := listMailboxAttrs(c.mb, parents, markSubscribed)
-		switch {
-		case c.nonexistent && cmd == "LSUB":
-			attrs = `\Noselect`
-		case c.nonexistent || c.virtual && opt.extended:
-			// RFC 5258 3: \NonExistent implies \Noselect.
-			attrs = childAttr(c.mb, parents) + ` \NonExistent`
-			if markSubscribed && c.mb.Subscribed {
-				attrs += ` \Subscribed`
+	list := func(ctx context.Context) error {
+		for _, c := range cands {
+			if !match(c.mb.Name) {
+				continue
 			}
-		case c.virtual, cmd == "LSUB" && !selected(c):
-			attrs = `\HasChildren \Noselect`
+			childInfo := childInfoOf.has(c.mb.Name)
+			if !selected(c) && !childInfo {
+				continue
+			}
+			attrs := listMailboxAttrs(c.mb, parents, markSubscribed)
+			switch {
+			case c.nonexistent && cmd == "LSUB":
+				attrs = `\Noselect`
+			case c.nonexistent || c.virtual && opt.extended:
+				// RFC 5258 3: \NonExistent implies \Noselect.
+				attrs = childAttr(c.mb, parents) + ` \NonExistent`
+				if markSubscribed && c.mb.Subscribed {
+					attrs += ` \Subscribed`
+				}
+			case c.virtual, cmd == "LSUB" && !selected(c):
+				attrs = `\HasChildren \Noselect`
+			}
+			// RFC 5819 2: only a folder that exists and meets the selection has a STATUS, asked before the LIST
+			// line, which must say \Noselect when the folder was deleted meanwhile.
+			status := ""
+			if len(opt.status) > 0 && !c.virtual && !c.nonexistent && selected(c) {
+				st, err := s.inbox.Status(ctx, s.principal.AccountID, c.mb.ID, opt.status)
+				switch {
+				case errors.Is(err, storage.ErrNotFound):
+					attrs += ` \Noselect`
+				case ctx.Err() != nil:
+					return ctx.Err()
+				case err != nil: // RFC 5819 2: one unreadable folder loses its STATUS, not the client its list
+					s.log.Error("imap: folder status not read", append(s.logAttrs(), "folder", c.mb.Name, "err", err)...)
+				default:
+					status = formatStatus(c.mb.Name, opt.status, st)
+				}
+			}
+			line := fmt.Sprintf(`%s (%s) "/" %s`, cmd, attrs, formatListMailbox(c.mb.Name))
+			if childInfo && opt.recursiveMatch {
+				line += ` ("CHILDINFO" (` + strings.Join(criteria, " ") + `))`
+			}
+			if err := s.untagged(line); err != nil {
+				return err
+			}
+			if status != "" {
+				if err := s.untagged(status); err != nil {
+					return err
+				}
+			}
 		}
-		line := fmt.Sprintf(`%s (%s) "/" %s`, cmd, attrs, formatListMailbox(c.mb.Name))
-		if childInfo && opt.recursiveMatch {
-			line += ` ("CHILDINFO" (` + strings.Join(criteria, " ") + `))`
-		}
-		if err := s.untagged(line); err != nil {
+		return nil
+	}
+	if len(opt.status) == 0 {
+		if err := list(ctx); err != nil {
 			return err
 		}
+		return s.tagged(tag, "OK "+cmd+" completed")
+	}
+	if slices.Contains(opt.status, "HIGHESTMODSEQ") { // as in STATUS (RFC 7162 3.1)
+		if err := s.enableCondstore(ctx); err != nil {
+			return err
+		}
+	}
+	// It may read every message of the account: not for a client that is gone.
+	w := s.watchCommand(ctx)
+	err = list(w.ctx)
+	if cause := w.end(); cause != nil {
+		return s.abortCommand(tag, cause)
+	}
+	if err != nil {
+		return err
 	}
 	return s.tagged(tag, "OK "+cmd+" completed")
 }

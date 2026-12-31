@@ -286,6 +286,9 @@ func (s *session) serveCommands(ctx context.Context) error {
 		case "SELECT", "EXAMINE":
 			name, qr, condstore, err := selectMailboxArg(arg, s.qresync)
 			if err != nil {
+				if err := s.closeSelected(); err != nil {
+					return err
+				}
 				if err := s.tagged(tag, selectNameError(err)); err != nil {
 					return err
 				}
@@ -483,7 +486,7 @@ func (s *session) capabilityLine() string {
 		caps = append(caps, "LOGINDISABLED")
 	}
 	if s.principal.AccountID != 0 {
-		caps = append(caps, "ENABLE", "IDLE", "NAMESPACE", "UIDPLUS", "UNSELECT", "SPECIAL-USE", "LIST-EXTENDED", "CONDSTORE", "SORT", "SORT=DISPLAY", "I18NLEVEL=1", "THREAD=REFERENCES", "THREAD=ORDEREDSUBJECT", "ESEARCH", "ESORT", "BINARY", "MULTIAPPEND", "NOTIFY", "UIDBATCHES", "CATENATE", "CONTEXT=SEARCH", "CONTEXT=SORT", "URLAUTH", "URLAUTH=BINARY", "QUOTA", "QUOTA=RES-STORAGE", "QUOTA=RES-MESSAGE")
+		caps = append(caps, "ENABLE", "IDLE", "NAMESPACE", "UIDPLUS", "UNSELECT", "SPECIAL-USE", "LIST-EXTENDED", "LIST-STATUS", "STATUS=SIZE", "CONDSTORE", "SORT", "SORT=DISPLAY", "I18NLEVEL=1", "THREAD=REFERENCES", "THREAD=ORDEREDSUBJECT", "ESEARCH", "ESORT", "BINARY", "MULTIAPPEND", "NOTIFY", "UIDBATCHES", "CATENATE", "CONTEXT=SEARCH", "CONTEXT=SORT", "URLAUTH", "URLAUTH=BINARY", "QUOTA", "QUOTA=RES-STORAGE", "QUOTA=RES-MESSAGE")
 	}
 	return "CAPABILITY " + strings.Join(caps, " ")
 }
@@ -634,17 +637,23 @@ func (s *session) cmdStartTLS(tag string) error {
 	return nil
 }
 
+// closeSelected closes the selected mailbox for SELECT/EXAMINE, also when they fail (RFC 3501 6.3.1): a
+// STORE or EXPUNGE sent after a refused SELECT must not change the previous one. CLOSED marks where its
+// responses end (RFC 7162 3.2.11, required with CONDSTORE advertised).
+func (s *session) closeSelected() error {
+	if !s.selected {
+		return nil
+	}
+	s.unselect()
+	return s.untagged("OK [CLOSED] Previous mailbox closed")
+}
+
 func (s *session) openMailbox(ctx context.Context, tag, name string, examine bool, qr *qresyncParams) error {
 	if s.principal.AccountID == 0 {
 		return s.tagged(tag, "NO LOGIN required")
 	}
-	// SELECT/EXAMINE closes the selected mailbox even when it fails (RFC 3501 6.3.1); CLOSED marks
-	// where its responses end (RFC 7162 3.2.11, required with CONDSTORE advertised).
-	if s.selected {
-		s.unselect()
-		if err := s.untagged("OK [CLOSED] Previous mailbox closed"); err != nil {
-			return err
-		}
+	if err := s.closeSelected(); err != nil {
+		return err
 	}
 	mbox, err := s.inbox.ResolveMailbox(ctx, s.principal.AccountID, name)
 	if err != nil {
@@ -985,8 +994,12 @@ func (s *session) cmdStatus(ctx context.Context, tag, arg string) error {
 		return err
 	}
 	st, err := s.inbox.Status(ctx, s.principal.AccountID, mbox.ID, fields)
-	if err != nil {
-		return err
+	if errors.Is(err, storage.ErrNotFound) { // deleted meanwhile
+		return s.tagged(tag, "NO mailbox does not exist")
+	}
+	if err != nil { // one unreadable folder does not end the session, as in LIST
+		s.log.Error("imap: folder status not read", append(s.logAttrs(), "folder", mbox.Name, "err", err)...)
+		return s.tagged(tag, "NO mailbox status not available")
 	}
 	if err := s.untagged(formatStatus(mbox.Name, fields, st)); err != nil {
 		return err
@@ -1522,12 +1535,6 @@ func formatSearch(nums []uint32) string {
 
 func formatListMailbox(name string) string { return quoteMailbox(name) }
 
-// parseMailboxName reads arg as one mailbox astring; "" when it is not exactly one.
-func parseMailboxName(arg string) string {
-	name, _ := onlyAString(arg)
-	return name
-}
-
 // splitCommand splits off the first word. The rest keeps trailing bytes, which may belong to a literal.
 func splitCommand(arg string) (cmd, rest string) {
 	arg = strings.TrimLeft(arg, " ")
@@ -1893,22 +1900,24 @@ func parseStatusArg(arg string) (name string, fields []string, ok bool) {
 	if len(rest) < 2 || rest[0] != '(' || rest[len(rest)-1] != ')' {
 		return "", nil, false
 	}
-	inner := strings.TrimSpace(rest[1 : len(rest)-1])
-	if inner == "" {
-		return "", nil, false
-	}
-	for _, f := range strings.Fields(strings.ToUpper(inner)) {
+	fields, ok = parseStatusItems(rest[1 : len(rest)-1])
+	return name, fields, ok
+}
+
+// parseStatusItems parses the data items of STATUS and of LIST RETURN (STATUS (...)). A repeated item
+// counts once: thousands of them, answered for each folder of a LIST, would make one line cost gigabytes.
+func parseStatusItems(s string) (items []string, ok bool) {
+	for _, f := range strings.Fields(strings.ToUpper(s)) {
 		switch f {
-		case "MESSAGES", "RECENT", "UNSEEN", "UIDNEXT", "UIDVALIDITY", "HIGHESTMODSEQ", "DELETED", "DELETED-STORAGE":
-			fields = append(fields, f)
+		case "MESSAGES", "RECENT", "UNSEEN", "UIDNEXT", "UIDVALIDITY", "HIGHESTMODSEQ", "DELETED", "DELETED-STORAGE", "SIZE":
+			if !slices.Contains(items, f) {
+				items = append(items, f)
+			}
 		default:
-			return "", nil, false
+			return nil, false
 		}
 	}
-	if len(fields) == 0 {
-		return "", nil, false
-	}
-	return name, fields, true
+	return items, len(items) > 0
 }
 
 func formatStatus(name string, fields []string, st mail.MailboxStatus) string {
@@ -1931,6 +1940,8 @@ func formatStatus(name string, fields []string, st mail.MailboxStatus) string {
 			parts = append(parts, fmt.Sprintf("DELETED %d", st.Deleted))
 		case "DELETED-STORAGE":
 			parts = append(parts, fmt.Sprintf("DELETED-STORAGE %d", st.DeletedStorage))
+		case "SIZE":
+			parts = append(parts, fmt.Sprintf("SIZE %d", st.Size))
 		}
 	}
 	return fmt.Sprintf("STATUS %s (%s)", formatListMailbox(name), strings.Join(parts, " "))

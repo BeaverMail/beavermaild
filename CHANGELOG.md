@@ -14,6 +14,18 @@
   `"relay_starttls": true` (off by default; port 465 and loopback excepted), a new `relay_host` without the
   password again, or a user without a password. Relays already stored are checked only when changed.
 
+- IMAP `LIST-STATUS` (RFC 5819): `LIST "" "*" RETURN (STATUS (MESSAGES UNSEEN))` lists the folders with their
+  counters in one command, instead of one `STATUS` for each folder.
+- IMAP `STATUS=SIZE` (RFC 8438): `STATUS` and `LIST-STATUS` give the size of a folder. It is the sum of
+  `RFC822.SIZE`; the quota can count a little less, for messages stored with LF line ends.
+- IMAP: `DELETE Old Mail`, a name with a space sent without quotes, deleted the folder `Old`. Text after the name
+  is now a syntax error (`BAD`, nothing is changed), also in `CREATE`, `SELECT`, `EXAMINE`, `SUBSCRIBE` and
+  `UNSUBSCRIBE`.
+- IMAP `SELECT` and `EXAMINE`: a folder such as `Mail (old)`, its name sent as a literal, was refused with `BAD`.
+- IMAP `SELECT` and `EXAMINE`: with an empty or invalid name, or a syntax error, they left the previous folder open,
+  and a `STORE` or `EXPUNGE` sent next removed its messages. A refused `SELECT` now closes it (RFC 3501 6.3.1).
+- IMAP `STATUS`: an item asked more than once is answered once. A folder that cannot be read, or was deleted
+  meanwhile, gets `NO` instead of a closed connection.
 - Security (relay of a domain): changing `relay_host` without the password kept the stored one, so an admin of the
   tenant, or whoever had their key, could point the relay to a server of their own and read it. The password now
   stays with its host: a new host needs it again, or the change gets `400`.
