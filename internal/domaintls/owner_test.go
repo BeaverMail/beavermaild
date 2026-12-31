@@ -6,6 +6,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -152,12 +153,16 @@ func TestWarnExpiry(t *testing.T) {
 	}
 }
 
-// hangingCA never answers.
-type hangingCA struct{}
+// hangingCA does not answer until it is closed.
+type hangingCA chan struct{}
 
-func (hangingCA) RoundTrip(r *http.Request) (*http.Response, error) {
-	<-r.Context().Done()
-	return nil, r.Context().Err()
+func (ca hangingCA) RoundTrip(r *http.Request) (*http.Response, error) {
+	select {
+	case <-ca:
+		return nil, net.ErrClosed
+	case <-r.Context().Done():
+		return nil, r.Context().Err()
+	}
 }
 
 type lineWriter chan string
@@ -171,10 +176,13 @@ func TestWarnExpiryBeforeACME(t *testing.T) {
 	certFile, keyFile := tlstest.WritePEM(t, t.TempDir(), []string{"mail.example.com"})
 	m := newTestManager(t, Options{CertFile: certFile, KeyFile: keyFile, ACMEHosts: []string{"acme.example.com"}, Log: slog.New(slog.NewTextHandler(lines, nil))})
 	m.global.cert.Leaf.NotAfter = time.Now().Add(-time.Hour)
-	m.acme.Client = &acme.Client{HTTPClient: &http.Client{Transport: hangingCA{}}}
+	ca := make(hangingCA)
+	m.acme.Client = &acme.Client{HTTPClient: &http.Client{Transport: ca}}
 	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	go m.Run(ctx)
+	done := make(chan struct{})
+	// Run writes in the directory the test removes: wait for it. autocert does not follow ctx, so end its request.
+	defer func() { cancel(); close(ca); <-done }()
+	go func() { defer close(done); m.Run(ctx) }()
 	select {
 	case l := <-lines:
 		if !strings.Contains(l, "expired") {
